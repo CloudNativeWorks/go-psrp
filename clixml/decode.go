@@ -86,7 +86,7 @@ func (d *Decoder) nextStart() (xml.StartElement, error) {
 	for {
 		tok, err := d.x.Token()
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return xml.StartElement{}, errEnd
 			}
 			return xml.StartElement{}, fmt.Errorf("clixml: %w", err)
@@ -159,7 +159,7 @@ func (d *Decoder) element(start xml.StartElement) (any, error) {
 }
 
 func (d *Decoder) primitive(tag, raw string) (any, error) {
-	bad := func(err error) error { return fmt.Errorf("clixml: <%s>%.40s: %v", tag, raw, err) }
+	bad := func(err error) error { return fmt.Errorf("clixml: <%s>%.40s: %w", tag, raw, err) }
 	switch tag {
 	case "S":
 		return unescape(raw), nil

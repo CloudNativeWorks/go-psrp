@@ -97,7 +97,7 @@ func Open(ctx context.Context, cfg Config) (*RunspacePool, error) {
 	}
 	p.frag.MaxSize = fragmentSize(envelopeV20)
 	if err := p.open(ctx); err != nil {
-		tr.Close()
+		_ = tr.Close()
 		return nil, err
 	}
 	return p, nil
@@ -162,7 +162,7 @@ func (p *RunspacePool) open(ctx context.Context) error {
 		for _, m := range msgs {
 			done, err := p.poolMessage(m)
 			if err != nil {
-				p.Close(context.WithoutCancel(ctx))
+				_ = p.Close(context.WithoutCancel(ctx))
 				return err
 			}
 			if done {
@@ -335,7 +335,7 @@ func (p *RunspacePool) Close(ctx context.Context) error {
 	}
 	p.closed = true
 	p.mu.Unlock()
-	defer p.tr.Close()
+	defer func() { _ = p.tr.Close() }()
 	if p.shellID == "" {
 		return nil
 	}

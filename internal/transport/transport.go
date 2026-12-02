@@ -162,9 +162,15 @@ func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte,
 			t.put(l)
 			return resp, nil
 		}
-		l.conn.Close()
 		var he *HTTPError
-		if errors.As(err, &he) || errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
+		if errors.As(err, &he) {
+			// A complete answer (a SOAP fault, typically a Receive timeout):
+			// the connection and its security context stay usable.
+			t.put(l)
+			return nil, err
+		}
+		_ = l.conn.Close()
+		if errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
 			return nil, err
 		}
 		if reused && retryable && attempt == 0 && deadConnection(err) {
@@ -191,7 +197,7 @@ func (t *Transport) take(ctx context.Context) (*lane, error) {
 			t.mu.Unlock()
 			return l, nil
 		}
-		l.conn.Close()
+		_ = l.conn.Close()
 	}
 	t.mu.Unlock()
 	return t.dial(ctx)
@@ -199,7 +205,7 @@ func (t *Transport) take(ctx context.Context) (*lane, error) {
 
 func (t *Transport) put(l *lane) {
 	if l.closing {
-		l.conn.Close()
+		_ = l.conn.Close()
 		return
 	}
 	l.lastUsed, l.used = time.Now(), true
@@ -213,7 +219,7 @@ func (t *Transport) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, l := range t.idle {
-		l.conn.Close()
+		_ = l.conn.Close()
 	}
 	t.idle = nil
 	return nil
@@ -252,7 +258,7 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 		}
 		tc := tls.Client(conn, cfg)
 		if err := tc.HandshakeContext(dctx); err != nil {
-			conn.Close()
+			_ = conn.Close()
 			return nil, fmt.Errorf("wsman: TLS handshake with %s: %w", t.cfg.Endpoint.Host, err)
 		}
 		if certs := tc.ConnectionState().PeerCertificates; len(certs) > 0 {
@@ -263,7 +269,7 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 	l := &lane{conn: conn, br: bufio.NewReaderSize(conn, 64<<10)}
 	if t.cfg.Auth != nil {
 		if err := t.authenticate(ctx, l, host, cbt); err != nil {
-			conn.Close()
+			_ = conn.Close()
 			return nil, err
 		}
 	}
@@ -366,11 +372,11 @@ func (t *Transport) send(ctx context.Context, l *lane, msg []byte) ([]byte, erro
 
 func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, body []byte) (*http.Response, []byte, error) {
 	if dl, ok := ctx.Deadline(); ok {
-		l.conn.SetDeadline(dl)
+		_ = l.conn.SetDeadline(dl)
 	} else {
-		l.conn.SetDeadline(time.Time{})
+		_ = l.conn.SetDeadline(time.Time{})
 	}
-	stop := context.AfterFunc(ctx, func() { l.conn.SetDeadline(time.Unix(1, 0)) })
+	stop := context.AfterFunc(ctx, func() { _ = l.conn.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
 
 	req := &http.Request{
@@ -399,7 +405,7 @@ func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, bod
 	if err != nil {
 		return nil, nil, wrapCtx(ctx, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	rbody, err := io.ReadAll(io.LimitReader(resp.Body, t.cfg.MaxResponse+1))
 	if err != nil {
 		return nil, nil, wrapCtx(ctx, err)
@@ -416,6 +422,12 @@ func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, bod
 func wrapCtx(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("wsman: %w", context.Cause(ctx))
+	}
+	// The connection deadline is the context's: its I/O timeout can fire
+	// a moment before the context's own timer does.
+	var ne net.Error
+	if dl, ok := ctx.Deadline(); ok && errors.As(err, &ne) && ne.Timeout() && !time.Now().Before(dl.Add(-50*time.Millisecond)) {
+		return fmt.Errorf("wsman: %w", context.DeadlineExceeded)
 	}
 	return fmt.Errorf("wsman: %w", err)
 }

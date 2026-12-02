@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"errors"
 	"math"
 	"net/url"
 	"reflect"
@@ -188,7 +189,7 @@ func TestRoundTrip(t *testing.T) {
 }
 
 func TestSecureStringNeedsCipher(t *testing.T) {
-	if _, err := Marshal(SecureString("x"), nil); err != ErrNoCipher {
+	if _, err := Marshal(SecureString("x"), nil); !errors.Is(err, ErrNoCipher) {
 		t.Fatalf("err = %v", err)
 	}
 	v, err := Unmarshal([]byte("<SS>AAAA</SS>"), nil)

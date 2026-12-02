@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -118,5 +119,35 @@ func TestLiveCancelAndBreak(t *testing.T) {
 	res, err := pool.PowerShell().AddCommand("Write-Output").AddArgument("still here").Invoke(ctx)
 	if err != nil || res.Output[0] != "still here" {
 		t.Fatalf("after stop: %v %#v", err, res)
+	}
+}
+
+// Receive timeouts on a sealed Kerberos connection keep the connection
+// (and the wrap sequence numbers) going.
+func TestLiveKerberosLongRunning(t *testing.T) {
+	cfg := liveConfig(t)
+	host, realm := os.Getenv("GOPSRP_KRB_HOST"), os.Getenv("GOPSRP_KRB_REALM")
+	if host == "" || realm == "" {
+		t.Skip("GOPSRP_KRB_HOST/GOPSRP_KRB_REALM not set")
+	}
+	user := cfg.Username[strings.IndexByte(cfg.Username, '\\')+1:]
+	cfg.Host, cfg.Auth, cfg.Username = host, AuthKerberos, user+"@"+realm
+	if kdc := os.Getenv("GOPSRP_KRB_KDC"); kdc != "" {
+		cfg.Kerberos.KDCs = []string{kdc}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(ctx)
+	res, err := pool.PowerShell().AddCommand("Start-Sleep").AddParameter("Seconds", int32(50)).Invoke(ctx)
+	if err != nil || len(res.Errors) > 0 {
+		t.Fatalf("%v %+v", err, res)
+	}
+	res, err = pool.PowerShell().AddCommand("Write-Output").AddArgument("after").Invoke(ctx)
+	if err != nil || res.Output[0] != "after" {
+		t.Fatalf("%v %+v", err, res)
 	}
 }

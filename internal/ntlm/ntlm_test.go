@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,7 +119,7 @@ func TestTamperedMessageIsRefused(t *testing.T) {
 	b.sealIn = newSession(negotiateFlags, exported).sealOut
 	sig, sealed := a.Seal([]byte("data"))
 	sealed[0] ^= 1
-	if _, err := b.Unseal(sig, sealed); err != ErrBadSignature {
+	if _, err := b.Unseal(sig, sealed); !errors.Is(err, ErrBadSignature) {
 		t.Fatalf("tampered message: err = %v", err)
 	}
 }

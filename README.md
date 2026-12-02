@@ -1,17 +1,178 @@
 # go-psrp
 
-A pure Go client for the PowerShell Remoting Protocol (MS-PSRP) over WSMan.
+A pure Go client for the PowerShell Remoting Protocol
+([MS-PSRP](https://learn.microsoft.com/openspecs/windows_protocols/ms-psrp/))
+over WinRM ([MS-WSMV](https://learn.microsoft.com/openspecs/windows_protocols/ms-wsmv/)).
 
-Work in progress. Done so far:
+It opens a runspace pool on a Windows host and runs PowerShell commands as
+**command objects**: the command name and every parameter travel as typed
+objects, never as script text. That is what
+[Just Enough Administration (JEA)](https://learn.microsoft.com/powershell/scripting/security/remoting/jea/overview)
+endpoints require, and what WinRS-based clients (which run
+`powershell.exe -EncodedCommand ...`) cannot do.
 
-- NTLMv2 with extended session security, MIC and TLS channel bindings
-- HTTP transport with connection-bound authentication and WSMan message
-  encryption over plain HTTP (`multipart/encrypted`)
+```go
+pool, err := psrp.Open(ctx, psrp.Config{
+	Host:              "web01.example.com",
+	UseTLS:            true,
+	Auth:              psrp.AuthNTLM,
+	Username:          `EXAMPLE\svc-deploy`,
+	Password:          password,
+	ConfigurationName: "CertDeploy", // a JEA endpoint; default Microsoft.PowerShell
+})
+if err != nil {
+	return err
+}
+defer pool.Close(ctx)
 
-The design follows [pypsrp](https://github.com/jborean93/pypsrp) and
-[pyspnego](https://github.com/jborean93/pyspnego) by Jordan Borean (MIT);
-both are also used as independent oracles in the tests.
+res, err := pool.PowerShell().
+	AddCommand("Install-SiteCertificate").
+	AddParameter("Pfx", pfxBytes).                               // byte[]
+	AddParameter("Password", clixml.SecureString(pfxPassword)). // SecureString
+	Invoke(ctx)
+```
+
+## Features
+
+- Runspace pools, pipelines of commands, named and positional parameters,
+  switches, pipeline input, `AddScript` for full-language endpoints.
+- All PowerShell streams: output, error, warning, verbose, debug,
+  information and progress, collected (`Invoke`) or streamed as they
+  arrive (`Events`, an `iter.Seq2`).
+- CLIXML serialization of the PowerShell primitive types, objects,
+  lists, dictionaries, enums and object references (`clixml` package).
+- `SecureString` values with the PSRP session key exchange (RSA +
+  AES-256), done automatically the first time a `SecureString` is sent.
+- Authentication:
+
+  | Method | HTTP (5985) | HTTPS (5986) |
+  |---|---|---|
+  | NTLMv2 (MIC, channel binding) | message encryption | TLS (+ optional message encryption) |
+  | Kerberos (mutual auth, channel binding) | RFC 4121 message encryption | TLS (+ optional message encryption) |
+  | Basic | only with `EncryptNever` and `AllowUnencrypted` | TLS |
+
+  Kerberos needs no `krb5.conf`: the configuration is built in memory and
+  the KDCs come from DNS SRV records or `KerberosConfig.KDCs`.
+- Large messages are fragmented both ways; multi-megabyte `byte[]`
+  parameters and outputs work (bounded by the server's
+  `MaximumReceivedObjectSizeMB`, 10 MB by default).
+- Long commands: the client keeps polling past the WinRM operation
+  timeout; cancelling the context (or breaking out of `Events`) stops the
+  pipeline on the server.
+- Connections are reused, each with its own authentication context;
+  several pipelines can run on one pool at the same time.
+- No cgo, no external tools.
+
+## Installation
+
+```sh
+go get github.com/CloudNativeWorks/go-psrp
+```
+
+Requires Go 1.27 or later.
+
+## Usage
+
+### Kerberos
+
+```go
+pool, err := psrp.Open(ctx, psrp.Config{
+	Host:     "web01.corp.example.com", // the DNS name: the SPN is HTTP/<Host>
+	Auth:     psrp.AuthKerberos,
+	Username: "svc-deploy@CORP.EXAMPLE.COM",
+	Password: password,
+	Kerberos: psrp.KerberosConfig{KDCs: []string{"dc01.corp.example.com"}},
+})
+```
+
+### Streaming records
+
+```go
+for ev, err := range pool.PowerShell().AddCommand("Get-ChildItem").AddParameter("Path", `C:\inetpub`).Events(ctx) {
+	if err != nil {
+		return err
+	}
+	switch ev.Stream {
+	case psrp.StreamOutput:
+		fmt.Println(ev.Value.(*clixml.Object).String("FullName"))
+	case psrp.StreamWarning:
+		log.Println(ev.Value.(*psrp.InformationalRecord).Message)
+	}
+}
+```
+
+### Errors
+
+- Non-terminating errors are in `Result.Errors` (`*psrp.ErrorRecord`).
+- A terminating error ends the pipeline: `Invoke` returns a
+  `*psrp.PipelineError` together with what was produced before it.
+- A refused or broken runspace pool fails `Open` with a `*psrp.PoolError`.
+- WinRM faults are `*psrp.Fault` values carrying the WinRM error code;
+  refused credentials are `psrp.ErrUnauthorized`.
+
+### Values
+
+`clixml` maps Go types to PowerShell types: `string`, `bool`, `int32`,
+`int64`, `[]byte` (`byte[]`), `time.Time` (`DateTime`), `time.Duration`
+(`TimeSpan`), `clixml.SecureString`, `[]any` (`Object[]`),
+`map[string]any` (`Hashtable`) and more. Objects come back as
+`*clixml.Object` with their type names and properties:
+
+```go
+o := res.Output[0].(*clixml.Object)
+o.IsType("System.IO.FileInfo")
+o.String("Name")
+v, ok := o.Property("Length")
+```
+
+## JEA notes
+
+- JEA endpoints run in `NoLanguage` mode: use `AddCommand`; the server
+  refuses `AddScript`.
+- Commands the role capability does not expose fail with
+  `CommandNotFoundException`.
+- The client declares no host, so commands that prompt (`Read-Host`,
+  confirmations) fail instead of hanging; pass `-Confirm:$false` where
+  needed.
+
+## Security notes
+
+- `clixml.SecureString` hides its value from `fmt` output.
+- Use HTTPS or message encryption. Basic over plain HTTP sends the
+  password in clear text and is refused unless `EncryptNever` is set.
+- Set `TLSConfig.RootCAs` (or verify the certificate yourself) instead of
+  `InsecureSkipVerify` in production.
+
+## Not supported (yet)
+
+CredSSP, certificate authentication, Kerberos delegation, disconnecting
+and reconnecting runspace pools, host callbacks, Kerberos message
+encryption with RC4 keys (use HTTPS for RC4-only accounts), the
+PowerShell 7 SSH transport.
+
+## Testing
+
+`go test ./...` runs offline: a fake WinRM server in the tests plays the
+server side, and the messages are compared byte for byte with what
+[pypsrp](https://github.com/jborean93/pypsrp) sends. With
+`GOPSRP_PYTHON` pointing to a Python that has
+[pyspnego](https://github.com/jborean93/pyspnego), the NTLM code is also
+checked against pyspnego's acceptor.
+
+Live tests run against a real host when these are set:
+
+| Variable | Meaning |
+|---|---|
+| `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM tests over HTTP and HTTPS |
+| `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests |
+
+They have been run against Windows Server 2022 (PowerShell 5.1).
+
+## Acknowledgements
+
+The protocol handling follows pypsrp and pyspnego by Jordan Borean (MIT),
+which were also used to capture reference traffic for the tests.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
@@ -60,7 +61,7 @@ func TestLiveWrongPassword(t *testing.T) {
 	u, _ := url.Parse("http://" + host + ":5985/wsman")
 	tr, _ := New(Config{Endpoint: u, Auth: &NTLM{User: user, Password: "definitely-wrong"}})
 	_, err := tr.Do(context.Background(), []byte(identify), true)
-	if err != ErrUnauthorized {
+	if !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("err = %v, want ErrUnauthorized", err)
 	}
 }

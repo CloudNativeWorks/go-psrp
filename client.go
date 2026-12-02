@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/CloudNativeWorks/go-psrp/internal/transport"
+	"github.com/CloudNativeWorks/go-psrp/internal/wsman"
 )
 
 // AuthMethod selects the HTTP authentication.
@@ -193,3 +194,10 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 	}
 	return tr, u, nil
 }
+
+// Fault is a WS-Management fault returned by the server, with the WinRM
+// error code (for example 2150858843: the shell no longer exists).
+type Fault = wsman.Fault
+
+// ErrUnauthorized is returned when the server refuses the credentials.
+var ErrUnauthorized = transport.ErrUnauthorized

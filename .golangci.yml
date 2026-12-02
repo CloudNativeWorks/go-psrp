@@ -1,0 +1,37 @@
+version: "2"
+linters:
+  enable:
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - revive
+    - unconvert
+    - unparam
+  settings:
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+    gosec:
+      excludes:
+        - G115 # integer conversions are bounded by the protocol
+  exclusions:
+    rules:
+      # NTLM is defined with MD4, MD5 and RC4, and PSRP fixes AES-CBC with a
+      # zero IV for SecureString; a client cannot choose otherwise.
+      - path: internal/ntlm/
+        linters: [gosec]
+        text: "G40[1-6]|G50[1-6]"
+      - path: internal/transport/
+        linters: [gosec]
+        text: "G401|G501"
+      - path: sessionkey\.go
+        linters: [gosec]
+        text: "G407"
+      - path: _test\.go
+        linters: [gosec, errcheck, unparam]
+formatters:
+  enable:
+    - gofmt
+    - goimports

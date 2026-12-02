@@ -16,11 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
 
-	"golang.org/x/crypto/md4"
+	"golang.org/x/crypto/md4" //nolint:staticcheck // NTOWFv2 is defined with MD4
 )
 
 // Negotiate flags (MS-NLMP 2.2.2.5).
@@ -230,7 +231,7 @@ func (c *Client) Authenticate(challengeMsg []byte) ([]byte, *Session, error) {
 	temp = append(temp, 0, 0, 0, 0)
 
 	ntProof := hmacMD5(responseKey, append(append([]byte{}, ch.serverChal...), temp...))
-	ntResponse := append(ntProof, temp...)
+	ntResponse := append(slices.Clone(ntProof), temp...)
 	var lmResponse []byte
 	if useMIC {
 		lmResponse = make([]byte, 24)

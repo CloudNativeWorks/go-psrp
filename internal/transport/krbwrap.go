@@ -80,7 +80,9 @@ func (s *krbSealer) Wrap(msg []byte) ([]byte, []byte, int, error) {
 	// Header part: token header, the rotated tail and the encrypted
 	// confounder; the data part is exactly the encrypted message.
 	cut := wrapRRC + confLen
-	header := append(hdr, rot[:cut]...)
+	header := make([]byte, 0, 16+cut)
+	header = append(header, hdr...)
+	header = append(header, rot[:cut]...)
 	return header, rot[cut:], 0, nil
 }
 

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install pyspnego (independent NTLM implementation for interop tests)
+        run: python -m pip install --quiet pyspnego==0.12.4
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        env:
+          GOPSRP_PYTHON: python
+        run: go test -race -count=1 ./...
+      - name: Fuzz (short)
+        run: |
+          go test -run '^$' -fuzz FuzzUnmarshal -fuzztime 20s ./clixml
+          go test -run '^$' -fuzz FuzzDefragment -fuzztime 20s ./internal/psrpmsg
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: latest
+
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
