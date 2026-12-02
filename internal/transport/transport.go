@@ -1,0 +1,421 @@
+// Package transport sends WSMan SOAP messages over HTTP(S) with
+// connection-bound authentication and optional message encryption.
+//
+// NTLM and Kerberos authenticate a TCP connection, and the keys that seal
+// messages belong to that connection. The transport therefore owns its
+// connections: each one is a lane that is dialled, authenticated once and
+// then reused for requests one at a time. Several lanes let a receive
+// long-poll run beside a send.
+package transport
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Encryption decides whether messages are sealed.
+type Encryption int
+
+const (
+	// EncryptAuto seals over plain HTTP and not over HTTPS.
+	EncryptAuto Encryption = iota
+	// EncryptAlways seals even over HTTPS.
+	EncryptAlways
+	// EncryptNever sends plain SOAP; the server must allow unencrypted
+	// traffic for plain HTTP.
+	EncryptNever
+)
+
+// Config configures a Transport.
+type Config struct {
+	Endpoint *url.URL // http(s)://host:port/wsman
+	TLS      *tls.Config
+	// Auth authenticates each connection. Nil with Basic set uses Basic.
+	Auth Authenticator
+	// Basic credentials (HTTPS only unless EncryptNever).
+	BasicUser, BasicPassword string
+	Encryption               Encryption
+	// DialTimeout bounds TCP connect plus TLS handshake (default 30 s).
+	DialTimeout time.Duration
+	// MaxConns caps the connections kept open (default 4).
+	MaxConns int
+	// IdleTimeout drops a connection idle this long instead of reusing it
+	// (default 60 s; HTTP.sys closes idle connections after 120 s).
+	IdleTimeout time.Duration
+	// MaxResponse caps a response body (default 64 MiB).
+	MaxResponse int64
+	Logger      *slog.Logger
+	// Dial replaces net.Dialer (tests, proxies).
+	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// Transport sends messages to one WSMan endpoint.
+type Transport struct {
+	cfg   Config
+	slots chan struct{}
+
+	mu   sync.Mutex
+	idle []*lane
+}
+
+// HTTPError is a non-200 answer. Body holds the (decrypted) SOAP fault
+// when the server sent one.
+type HTTPError struct {
+	Status int
+	Body   []byte
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("wsman: HTTP %d %s", e.Status, http.StatusText(e.Status))
+}
+
+// ErrUnauthorized is returned when the server refuses the credentials.
+var ErrUnauthorized = errors.New("wsman: the server refused the credentials (HTTP 401)")
+
+// New returns a Transport.
+func New(cfg Config) (*Transport, error) {
+	if cfg.Endpoint == nil {
+		return nil, errors.New("transport: no endpoint")
+	}
+	if cfg.Auth == nil && cfg.BasicUser == "" {
+		return nil, errors.New("transport: no authentication configured")
+	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 30 * time.Second
+	}
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = 4
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 60 * time.Second
+	}
+	if cfg.MaxResponse <= 0 {
+		cfg.MaxResponse = 64 << 20
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	if cfg.Auth == nil && cfg.Encryption == EncryptAlways {
+		return nil, errors.New("transport: Basic authentication cannot encrypt messages")
+	}
+	if cfg.Auth == nil && !cfg.secure() && cfg.Encryption != EncryptNever {
+		return nil, errors.New("transport: Basic authentication over plain HTTP needs EncryptNever (and AllowUnencrypted on the server)")
+	}
+	return &Transport{cfg: cfg, slots: make(chan struct{}, cfg.MaxConns)}, nil
+}
+
+func (c Config) secure() bool { return c.Endpoint.Scheme == "https" }
+
+func (c Config) seal() bool {
+	switch c.Encryption {
+	case EncryptAlways:
+		return true
+	case EncryptNever:
+		return false
+	default:
+		return !c.secure()
+	}
+}
+
+type lane struct {
+	conn     net.Conn
+	br       *bufio.Reader
+	sealer   Sealer
+	lastUsed time.Time
+	used     bool
+	closing  bool // the server announced Connection: close
+}
+
+// Do sends one SOAP message and returns the server's SOAP answer.
+// retryable says whether the message may be sent again on a fresh
+// connection when a reused one turns out to be dead before any answer.
+func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte, error) {
+	select {
+	case t.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-t.slots }()
+
+	for attempt := 0; ; attempt++ {
+		l, err := t.take(ctx)
+		if err != nil {
+			return nil, err
+		}
+		reused := l.used
+		resp, err := t.send(ctx, l, msg)
+		if err == nil {
+			t.put(l)
+			return resp, nil
+		}
+		l.conn.Close()
+		var he *HTTPError
+		if errors.As(err, &he) || errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
+			return nil, err
+		}
+		if reused && retryable && attempt == 0 && deadConnection(err) {
+			t.cfg.Logger.Debug("retrying on a new connection", "err", err)
+			continue
+		}
+		return nil, err
+	}
+}
+
+// deadConnection reports errors of a connection the server had already
+// closed: nothing of an answer arrived.
+func deadConnection(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "connection reset")
+}
+
+func (t *Transport) take(ctx context.Context) (*lane, error) {
+	t.mu.Lock()
+	for len(t.idle) > 0 {
+		l := t.idle[len(t.idle)-1]
+		t.idle = t.idle[:len(t.idle)-1]
+		if time.Since(l.lastUsed) < t.cfg.IdleTimeout {
+			t.mu.Unlock()
+			return l, nil
+		}
+		l.conn.Close()
+	}
+	t.mu.Unlock()
+	return t.dial(ctx)
+}
+
+func (t *Transport) put(l *lane) {
+	if l.closing {
+		l.conn.Close()
+		return
+	}
+	l.lastUsed, l.used = time.Now(), true
+	t.mu.Lock()
+	t.idle = append(t.idle, l)
+	t.mu.Unlock()
+}
+
+// Close closes the idle connections.
+func (t *Transport) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, l := range t.idle {
+		l.conn.Close()
+	}
+	t.idle = nil
+	return nil
+}
+
+func (t *Transport) dial(ctx context.Context) (*lane, error) {
+	host := t.cfg.Endpoint.Hostname()
+	port := t.cfg.Endpoint.Port()
+	if port == "" {
+		port = "5985"
+		if t.cfg.secure() {
+			port = "5986"
+		}
+	}
+	dctx, cancel := context.WithTimeout(ctx, t.cfg.DialTimeout)
+	defer cancel()
+	dial := t.cfg.Dial
+	if dial == nil {
+		dial = (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext
+	}
+	conn, err := dial(dctx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return nil, fmt.Errorf("wsman: connect %s: %w", t.cfg.Endpoint.Host, err)
+	}
+	var cbt []byte
+	if t.cfg.secure() {
+		cfg := t.cfg.TLS.Clone()
+		if cfg == nil {
+			cfg = &tls.Config{}
+		}
+		if cfg.ServerName == "" {
+			cfg.ServerName = host
+		}
+		if cfg.MinVersion == 0 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		tc := tls.Client(conn, cfg)
+		if err := tc.HandshakeContext(dctx); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("wsman: TLS handshake with %s: %w", t.cfg.Endpoint.Host, err)
+		}
+		if certs := tc.ConnectionState().PeerCertificates; len(certs) > 0 {
+			cbt = tlsServerEndPoint(certs[0])
+		}
+		conn = tc
+	}
+	l := &lane{conn: conn, br: bufio.NewReaderSize(conn, 64<<10)}
+	if t.cfg.Auth != nil {
+		if err := t.authenticate(ctx, l, host, cbt); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	return l, nil
+}
+
+// authenticate runs the handshake with empty POSTs, as a sealed message
+// can only be built once the context exists.
+func (t *Transport) authenticate(ctx context.Context, l *lane, host string, cbt []byte) error {
+	hs, err := t.cfg.Auth.Start(ctx, host, cbt)
+	if err != nil {
+		return err
+	}
+	scheme := t.cfg.Auth.Scheme()
+	var in []byte
+	for round := 0; round < 4; round++ {
+		out, err := hs.Step(in)
+		if err != nil {
+			return fmt.Errorf("wsman: %s authentication: %w", scheme, err)
+		}
+		if out == nil {
+			break
+		}
+		hdr := http.Header{}
+		hdr.Set("Authorization", scheme+" "+base64.StdEncoding.EncodeToString(out))
+		resp, body, err := t.roundTrip(ctx, l, hdr, nil)
+		if err != nil {
+			return err
+		}
+		tok, _ := authToken(resp.Header.Values("WWW-Authenticate"), scheme)
+		t.cfg.Logger.Debug("auth round", "scheme", scheme, "round", round, "status", resp.StatusCode, "token_bytes", len(tok))
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			if tok == nil {
+				return ErrUnauthorized
+			}
+			in = tok
+			continue
+		case http.StatusOK:
+			if tok != nil {
+				if _, err := hs.Step(tok); err != nil {
+					return fmt.Errorf("wsman: %s authentication: %w", scheme, err)
+				}
+			}
+			if !hs.Done() {
+				return fmt.Errorf("wsman: %s authentication did not complete", scheme)
+			}
+			if t.cfg.seal() {
+				s, err := hs.Sealer()
+				if err != nil {
+					return err
+				}
+				l.sealer = s
+			}
+			return nil
+		default:
+			return &HTTPError{Status: resp.StatusCode, Body: body}
+		}
+	}
+	return fmt.Errorf("wsman: %s authentication did not complete", scheme)
+}
+
+func (t *Transport) send(ctx context.Context, l *lane, msg []byte) ([]byte, error) {
+	hdr := http.Header{}
+	body := msg
+	if l.sealer != nil {
+		ct, sealed, err := sealBody(l.sealer, msg)
+		if err != nil {
+			return nil, err
+		}
+		hdr.Set("Content-Type", ct)
+		body = sealed
+	} else {
+		hdr.Set("Content-Type", "application/soap+xml;charset=UTF-8")
+		if t.cfg.Auth == nil {
+			hdr.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(t.cfg.BasicUser+":"+t.cfg.BasicPassword)))
+		}
+	}
+	resp, rbody, err := t.roundTrip(ctx, l, hdr, body)
+	if err != nil {
+		return nil, err
+	}
+	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "multipart/encrypted") || strings.HasPrefix(ct, "multipart/x-multi-encrypted") {
+		if l.sealer == nil {
+			return nil, errors.New("wsman: encrypted answer on an unsealed connection")
+		}
+		if rbody, err = openBody(l.sealer, rbody); err != nil {
+			return nil, err
+		}
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return rbody, nil
+	case http.StatusUnauthorized:
+		return nil, ErrUnauthorized
+	default:
+		return nil, &HTTPError{Status: resp.StatusCode, Body: rbody}
+	}
+}
+
+func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, body []byte) (*http.Response, []byte, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		l.conn.SetDeadline(dl)
+	} else {
+		l.conn.SetDeadline(time.Time{})
+	}
+	stop := context.AfterFunc(ctx, func() { l.conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+
+	req := &http.Request{
+		Method:        http.MethodPost,
+		URL:           t.cfg.Endpoint,
+		Host:          t.cfg.Endpoint.Host,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        hdr,
+		ContentLength: int64(len(body)),
+		Body:          http.NoBody,
+	}
+	if len(body) > 0 {
+		// A non-NoBody body with length 0 would be sent chunked, which
+		// HTTP.sys answers with 500 (or not at all over TLS).
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	hdr.Set("User-Agent", "go-psrp")
+	hdr.Set("Connection", "Keep-Alive")
+	hdr.Set("Content-Length", strconv.Itoa(len(body)))
+	if err := req.Write(l.conn); err != nil {
+		return nil, nil, wrapCtx(ctx, err)
+	}
+	resp, err := http.ReadResponse(l.br, req)
+	if err != nil {
+		return nil, nil, wrapCtx(ctx, err)
+	}
+	defer resp.Body.Close()
+	rbody, err := io.ReadAll(io.LimitReader(resp.Body, t.cfg.MaxResponse+1))
+	if err != nil {
+		return nil, nil, wrapCtx(ctx, err)
+	}
+	if int64(len(rbody)) > t.cfg.MaxResponse {
+		return nil, nil, fmt.Errorf("wsman: answer larger than %d bytes", t.cfg.MaxResponse)
+	}
+	if resp.Close {
+		l.closing = true
+	}
+	return resp, rbody, nil
+}
+
+func wrapCtx(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("wsman: %w", context.Cause(ctx))
+	}
+	return fmt.Errorf("wsman: %w", err)
+}
