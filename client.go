@@ -1,0 +1,195 @@
+// Package psrp is a PowerShell Remoting Protocol (MS-PSRP) client.
+//
+// It opens a runspace pool on a Windows host over WinRM (WS-Management)
+// and runs PowerShell commands as command objects, which is what Just
+// Enough Administration (JEA) endpoints require: parameters travel as
+// typed objects (strings, byte arrays, SecureStrings, ...), never as
+// script text.
+//
+//	pool, err := psrp.Open(ctx, psrp.Config{
+//		Host: "server.example.com", UseTLS: true,
+//		Auth: psrp.AuthNTLM, Username: `EXAMPLE\user`, Password: "...",
+//	})
+//	defer pool.Close(ctx)
+//	res, err := pool.PowerShell().
+//		AddCommand("Get-Item").AddParameter("Path", `C:\Windows`).
+//		Invoke(ctx)
+package psrp
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CloudNativeWorks/go-psrp/internal/transport"
+)
+
+// AuthMethod selects the HTTP authentication.
+type AuthMethod int
+
+const (
+	// AuthNTLM authenticates with NTLMv2 (Negotiate scheme).
+	AuthNTLM AuthMethod = iota
+	// AuthKerberos authenticates with Kerberos; the host must be named by
+	// its DNS name (the SPN is HTTP/<host>).
+	AuthKerberos
+	// AuthBasic sends the password in every request; use it over HTTPS
+	// with a local account only.
+	AuthBasic
+)
+
+func (a AuthMethod) String() string {
+	switch a {
+	case AuthNTLM:
+		return "ntlm"
+	case AuthKerberos:
+		return "kerberos"
+	case AuthBasic:
+		return "basic"
+	}
+	return "auth(" + strconv.Itoa(int(a)) + ")"
+}
+
+// Encryption decides whether WSMan messages are sealed with the
+// authentication's session key.
+type Encryption = transport.Encryption
+
+const (
+	// EncryptAuto seals over HTTP and relies on TLS over HTTPS.
+	EncryptAuto = transport.EncryptAuto
+	// EncryptAlways seals over HTTPS too.
+	EncryptAlways = transport.EncryptAlways
+	// EncryptNever sends plain SOAP (the server must allow it on HTTP).
+	EncryptNever = transport.EncryptNever
+)
+
+// Config describes the connection to one host.
+type Config struct {
+	// Host is the DNS name or address of the server.
+	Host string
+	// Port defaults to 5985 (HTTP) or 5986 (HTTPS).
+	Port int
+	// UseTLS selects HTTPS.
+	UseTLS bool
+	// Path defaults to "/wsman".
+	Path string
+	// TLSConfig is used for HTTPS (RootCAs, ServerName, ...).
+	TLSConfig *tls.Config
+
+	Auth     AuthMethod
+	Username string // "DOMAIN\user", "user@REALM" or a local "user"
+	Password string
+	// Kerberos holds the Kerberos settings for AuthKerberos.
+	Kerberos KerberosConfig
+
+	Encryption Encryption
+
+	// ConfigurationName is the session configuration (endpoint), e.g. a
+	// JEA endpoint name. Default "Microsoft.PowerShell".
+	ConfigurationName string
+
+	// OperationTimeout is how long one Receive waits on the server
+	// (default 20 s); the client keeps polling while a command runs.
+	OperationTimeout time.Duration
+	// RequestTimeout bounds one HTTP request (default OperationTimeout + 30 s).
+	RequestTimeout time.Duration
+	// IdleTimeout, when set, asks the server to close the runspace pool
+	// after this much inactivity.
+	IdleTimeout time.Duration
+	// MaxConnections caps the TCP connections to the host (default 4).
+	MaxConnections int
+	// DialTimeout bounds TCP connect plus TLS handshake (default 30 s).
+	DialTimeout time.Duration
+	// Dial replaces the network dialer (proxies, tests).
+	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	Logger *slog.Logger
+}
+
+// KerberosConfig configures AuthKerberos. Nothing is read from krb5.conf.
+type KerberosConfig struct {
+	// Realm is the Kerberos realm; derived from Username when it is
+	// "user@REALM" or "DOMAIN\user" (DOMAIN must then be the realm's name).
+	Realm string
+	// KDCs are "host[:port]" entries; empty means DNS SRV lookup of
+	// _kerberos._tcp.<realm>.
+	KDCs []string
+	// SPN overrides the service principal (default "HTTP/<Host>").
+	SPN string
+}
+
+func (c *Config) endpoint() (*url.URL, error) {
+	if c.Host == "" {
+		return nil, errors.New("psrp: Config.Host is empty")
+	}
+	scheme, port := "http", 5985
+	if c.UseTLS {
+		scheme, port = "https", 5986
+	}
+	if c.Port != 0 {
+		port = c.Port
+	}
+	path := c.Path
+	if path == "" {
+		path = "/wsman"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return &url.URL{Scheme: scheme, Host: net.JoinHostPort(c.Host, strconv.Itoa(port)), Path: path}, nil
+}
+
+func (c *Config) resourceURI() string {
+	name := c.ConfigurationName
+	if name == "" {
+		name = "Microsoft.PowerShell"
+	}
+	if strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://") {
+		return name
+	}
+	return "http://schemas.microsoft.com/powershell/" + name
+}
+
+func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
+	u, err := c.endpoint()
+	if err != nil {
+		return nil, nil, err
+	}
+	tc := transport.Config{
+		Endpoint:    u,
+		TLS:         c.TLSConfig,
+		Encryption:  c.Encryption,
+		DialTimeout: c.DialTimeout,
+		MaxConns:    c.MaxConnections,
+		Logger:      c.Logger,
+	}
+	if c.Dial != nil {
+		tc.Dial = func(ctx context.Context, n, a string) (net.Conn, error) { return c.Dial(ctx, n, a) }
+	}
+	switch c.Auth {
+	case AuthNTLM:
+		tc.Auth = &transport.NTLM{User: c.Username, Password: c.Password}
+	case AuthKerberos:
+		k, err := newKerberos(c)
+		if err != nil {
+			return nil, nil, err
+		}
+		tc.Auth = k
+	case AuthBasic:
+		tc.BasicUser, tc.BasicPassword = c.Username, c.Password
+	default:
+		return nil, nil, fmt.Errorf("psrp: unknown auth method %v", c.Auth)
+	}
+	tr, err := transport.New(tc)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tr, u, nil
+}

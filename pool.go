@@ -1,0 +1,350 @@
+package psrp
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/CloudNativeWorks/go-psrp/clixml"
+	"github.com/CloudNativeWorks/go-psrp/internal/psrpmsg"
+	"github.com/CloudNativeWorks/go-psrp/internal/transport"
+	"github.com/CloudNativeWorks/go-psrp/internal/wsman"
+)
+
+// Runspace pool states (System.Management.Automation.Runspaces.RunspacePoolState).
+const (
+	poolOpened = 2
+	poolClosed = 3
+	poolBroken = 5
+)
+
+// Envelope sizes: 150 KiB until the server says it speaks protocol 2.2 or
+// later, then 500 KiB (the WinRM default MaxEnvelopeSizekb).
+const (
+	envelopeV20 = 153600
+	envelopeV22 = 512000
+)
+
+// RunspacePool is an open runspace pool (a PowerShell session) on a host.
+// It is safe for concurrent use; each PowerShell runs on its own pipeline.
+type RunspacePool struct {
+	cfg     Config
+	log     *slog.Logger
+	tr      *transport.Transport
+	ws      *wsman.Client
+	id      clixml.GUID
+	shellID string
+
+	mu           sync.Mutex
+	frag         psrpmsg.Fragmenter
+	cipher       *sessionCipher
+	pendingKey   *rsa.PrivateKey
+	keyExchanged bool
+	closed       bool
+
+	// ProtocolVersion is the PSRP version the server announced.
+	ProtocolVersion string
+	// PSVersionTable is the server's $PSVersionTable (nil if not sent).
+	PSVersionTable *clixml.Object
+	// ApplicationPrivateData is the whole APPLICATION_PRIVATE_DATA object.
+	ApplicationPrivateData *clixml.Object
+}
+
+func newGUID() clixml.GUID {
+	var g clixml.GUID
+	_, _ = rand.Read(g[:])
+	g[6] = g[6]&0x0f | 0x40
+	g[8] = g[8]&0x3f | 0x80
+	return g
+}
+
+func upper(g clixml.GUID) string { return strings.ToUpper(g.String()) }
+
+// Open creates a runspace pool on the host and waits until it is open.
+func Open(ctx context.Context, cfg Config) (*RunspacePool, error) {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	if cfg.OperationTimeout <= 0 {
+		cfg.OperationTimeout = 20 * time.Second
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = cfg.OperationTimeout + 30*time.Second
+	}
+	tr, u, err := cfg.newTransport()
+	if err != nil {
+		return nil, err
+	}
+	p := &RunspacePool{
+		cfg: cfg,
+		log: cfg.Logger,
+		tr:  tr,
+		id:  newGUID(),
+		ws: &wsman.Client{
+			Doer:             tr,
+			To:               u.String(),
+			ResourceURI:      cfg.resourceURI(),
+			MaxEnvelopeSize:  envelopeV20,
+			OperationTimeout: cfg.OperationTimeout,
+		},
+	}
+	p.frag.MaxSize = fragmentSize(envelopeV20)
+	if err := p.open(ctx); err != nil {
+		tr.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+// fragmentSize is the largest fragment (header included) whose base64
+// form fits an envelope of the given size beside the SOAP header.
+func fragmentSize(envelope int) int {
+	const overhead = 4096
+	return (envelope - overhead) / 4 * 3
+}
+
+func (p *RunspacePool) message(typ uint32, pid clixml.GUID, data []byte) []byte {
+	m := psrpmsg.Message{Destination: psrpmsg.ToServer, Type: typ, RPID: p.id, PID: pid, Data: data}
+	return m.Marshal()
+}
+
+func (p *RunspacePool) marshal(v any) ([]byte, error) {
+	p.mu.Lock()
+	c := p.cipher
+	p.mu.Unlock()
+	var ci clixml.Cipher
+	if c != nil {
+		ci = c
+	}
+	return clixml.Marshal(v, ci)
+}
+
+func (p *RunspacePool) open(ctx context.Context) error {
+	capData, _ := p.marshal(sessionCapability())
+	initData, err := p.marshal(initRunspacePool())
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	blobs := p.frag.Pack(
+		p.message(psrpmsg.SessionCapability, clixml.GUID{}, capData),
+		p.message(psrpmsg.InitRunspacePool, clixml.GUID{}, initData),
+	)
+	p.mu.Unlock()
+
+	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	shellID, err := p.ws.CreateShell(rctx, upper(p.id),
+		[]wsman.Option{{Name: "protocolversion", Value: "2.3", MustComply: true}},
+		base64.StdEncoding.EncodeToString(blobs[0]), p.cfg.IdleTimeout)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("psrp: open runspace pool: %w", err)
+	}
+	p.shellID = shellID
+	for _, b := range blobs[1:] {
+		if err := p.send(ctx, "", "stdin", b); err != nil {
+			return err
+		}
+	}
+	var defrag psrpmsg.Defragmenter
+	for {
+		msgs, _, err := p.receive(ctx, "", &defrag)
+		if err != nil {
+			return fmt.Errorf("psrp: open runspace pool: %w", err)
+		}
+		for _, m := range msgs {
+			done, err := p.poolMessage(m)
+			if err != nil {
+				p.Close(context.WithoutCancel(ctx))
+				return err
+			}
+			if done {
+				return nil
+			}
+		}
+	}
+}
+
+// poolMessage handles a runspace-pool level message. done is true when
+// the pool reached the Opened state.
+func (p *RunspacePool) poolMessage(m *psrpmsg.Message) (done bool, err error) {
+	v, err := p.unmarshal(m.Data)
+	if err != nil {
+		return false, err
+	}
+	o, _ := v.(*clixml.Object)
+	switch m.Type {
+	case psrpmsg.SessionCapability:
+		if s, ok := o.Property("protocolversion"); ok {
+			p.ProtocolVersion = fmt.Sprint(s)
+			if versionAtLeast(p.ProtocolVersion, 2, 2) {
+				p.ws.MaxEnvelopeSize = envelopeV22
+				p.mu.Lock()
+				p.frag.MaxSize = fragmentSize(envelopeV22)
+				p.mu.Unlock()
+			}
+		}
+	case psrpmsg.ApplicationPrivateData:
+		p.ApplicationPrivateData = o.Object("ApplicationPrivateData")
+		if apd := p.ApplicationPrivateData; apd != nil {
+			if t, ok := apd.Lookup("PSVersionTable"); ok {
+				p.PSVersionTable, _ = t.(*clixml.Object)
+			}
+		}
+	case psrpmsg.RunspacePoolState:
+		st, _ := o.Property("RunspaceState")
+		switch st {
+		case int32(poolOpened):
+			return true, nil
+		case int32(poolBroken), int32(poolClosed):
+			rec := newErrorRecord(o.Object("ExceptionAsErrorRecord"))
+			return false, &PoolError{State: fmt.Sprint(st), Record: rec}
+		}
+	case psrpmsg.EncryptedSessionKey:
+		return false, p.acceptSessionKey(o.String("EncryptedSessionKey"))
+	case psrpmsg.PublicKeyRequest:
+		p.log.Debug("server asked for the public key")
+	default:
+		p.log.Debug("runspace pool message ignored", "type", fmt.Sprintf("%#x", m.Type))
+	}
+	return false, nil
+}
+
+// PoolError is returned when the runspace pool is broken or closed by the
+// server, e.g. when the user may not use the session configuration.
+type PoolError struct {
+	State  string
+	Record *ErrorRecord
+}
+
+func (e *PoolError) Error() string {
+	return "psrp: runspace pool state " + e.State + ": " + e.Record.Error()
+}
+
+func (e *PoolError) Unwrap() error { return e.Record }
+
+func versionAtLeast(v string, major, minor int) bool {
+	var a, b int
+	if _, err := fmt.Sscanf(v, "%d.%d", &a, &b); err != nil {
+		return false
+	}
+	return a > major || (a == major && b >= minor)
+}
+
+func (p *RunspacePool) unmarshal(data []byte) (any, error) {
+	p.mu.Lock()
+	c := p.cipher
+	p.mu.Unlock()
+	var ci clixml.Cipher
+	if c != nil {
+		ci = c
+	}
+	return clixml.Unmarshal(data, ci)
+}
+
+func (p *RunspacePool) send(ctx context.Context, commandID, stream string, data []byte) error {
+	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	defer cancel()
+	return p.ws.Send(rctx, p.shellID, commandID, stream, data)
+}
+
+// receive runs one Receive and returns the messages it completed.
+func (p *RunspacePool) receive(ctx context.Context, commandID string, defrag *psrpmsg.Defragmenter) ([]*psrpmsg.Message, bool, error) {
+	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	r, err := p.ws.Receive(rctx, p.shellID, commandID)
+	cancel()
+	if err != nil {
+		return nil, false, err
+	}
+	var out []*psrpmsg.Message
+	for _, ch := range r.Chunks {
+		raws, err := defrag.Feed(ch.Data)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, raw := range raws {
+			m, err := psrpmsg.Unmarshal(raw)
+			if err != nil {
+				return nil, false, err
+			}
+			out = append(out, m)
+		}
+	}
+	return out, r.Done, nil
+}
+
+// ExchangeKeys runs the session key exchange that SecureString values
+// need. It runs at most once per pool; Invoke calls it when a parameter
+// or input holds a SecureString.
+func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
+	p.mu.Lock()
+	if p.keyExchanged {
+		p.mu.Unlock()
+		return nil
+	}
+	p.mu.Unlock()
+	priv, pub, err := newExchangeKey()
+	if err != nil {
+		return err
+	}
+	data, _ := clixml.Marshal(&clixml.Object{Extended: []clixml.Property{{Name: "PublicKey", Value: pub}}}, nil)
+	p.mu.Lock()
+	p.pendingKey = priv
+	blobs := p.frag.Pack(p.message(psrpmsg.PublicKey, clixml.GUID{}, data))
+	p.mu.Unlock()
+	for _, b := range blobs {
+		if err := p.send(ctx, "", "stdin", b); err != nil {
+			return fmt.Errorf("psrp: key exchange: %w", err)
+		}
+	}
+	var defrag psrpmsg.Defragmenter
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		msgs, _, err := p.receive(ctx, "", &defrag)
+		if err != nil {
+			return fmt.Errorf("psrp: key exchange: %w", err)
+		}
+		for _, m := range msgs {
+			if _, err := p.poolMessage(m); err != nil {
+				return err
+			}
+		}
+		p.mu.Lock()
+		done := p.keyExchanged
+		p.mu.Unlock()
+		if done {
+			return nil
+		}
+	}
+	return errors.New("psrp: key exchange: no session key from the server")
+}
+
+// Close closes the runspace pool on the server and the connections.
+func (p *RunspacePool) Close(ctx context.Context) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.mu.Unlock()
+	defer p.tr.Close()
+	if p.shellID == "" {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	defer cancel()
+	return p.ws.Delete(rctx, p.shellID)
+}
+
+// PowerShell returns a new, empty pipeline builder on this pool.
+func (p *RunspacePool) PowerShell() *PowerShell {
+	return &PowerShell{pool: p}
+}
