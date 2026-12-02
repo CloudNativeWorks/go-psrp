@@ -3,6 +3,7 @@ package psrp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -175,5 +176,36 @@ func TestFakeWrongPassword(t *testing.T) {
 	_, err := Open(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Pipelines started together with SecureStrings share one key exchange.
+func TestFakeConcurrentSecureStrings(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	errs := make(chan error, 6)
+	for i := range 6 {
+		go func() {
+			res, err := pool.PowerShell().AddCommand("Echo-Secure").AddArgument(clixml.SecureString(fmt.Sprint("s", i))).Invoke(ctx)
+			if err == nil && res.Output[0] != fmt.Sprint("plain:s", i) {
+				err = fmt.Errorf("pipeline %d got %v", i, res.Output)
+			}
+			errs <- err
+		}()
+	}
+	for range 6 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := 0
+	for _, a := range f.requests {
+		if a == "Send" {
+			keys++
+		}
+	}
+	if keys != 1 {
+		t.Fatalf("%d public keys sent, want 1", keys)
 	}
 }

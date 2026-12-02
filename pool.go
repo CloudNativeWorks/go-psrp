@@ -43,6 +43,7 @@ type RunspacePool struct {
 	shellID string
 
 	mu           sync.Mutex
+	keyMu        sync.Mutex // one key exchange at a time
 	frag         psrpmsg.Fragmenter
 	cipher       *sessionCipher
 	pendingKey   *rsa.PrivateKey
@@ -157,6 +158,7 @@ func (p *RunspacePool) open(ctx context.Context) error {
 	for {
 		msgs, _, err := p.receive(ctx, "", &defrag)
 		if err != nil {
+			_ = p.Close(context.WithoutCancel(ctx))
 			return fmt.Errorf("psrp: open runspace pool: %w", err)
 		}
 		for _, m := range msgs {
@@ -284,6 +286,8 @@ func (p *RunspacePool) receive(ctx context.Context, commandID string, defrag *ps
 // need. It runs at most once per pool; Invoke calls it when a parameter
 // or input holds a SecureString.
 func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
+	p.keyMu.Lock()
+	defer p.keyMu.Unlock()
 	p.mu.Lock()
 	if p.keyExchanged {
 		p.mu.Unlock()
