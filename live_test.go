@@ -98,3 +98,46 @@ func TestLiveSession(t *testing.T) {
 		})
 	}
 }
+
+// TestLiveKerberos needs GOPSRP_KRB_HOST (the server's DNS name),
+// GOPSRP_KRB_REALM and optionally GOPSRP_KRB_KDC.
+func TestLiveKerberos(t *testing.T) {
+	base := liveConfig(t)
+	host, realm := os.Getenv("GOPSRP_KRB_HOST"), os.Getenv("GOPSRP_KRB_REALM")
+	if host == "" || realm == "" {
+		t.Skip("GOPSRP_KRB_HOST/GOPSRP_KRB_REALM not set")
+	}
+	user := base.Username
+	if i := strings.IndexByte(user, '\\'); i >= 0 {
+		user = user[i+1:]
+	}
+	for _, tc := range []struct {
+		name string
+		tls  bool
+		enc  Encryption
+	}{{"http-sealed", false, EncryptAuto}, {"https", true, EncryptAuto}, {"https-sealed", true, EncryptAlways}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			cfg.Host, cfg.UseTLS, cfg.Encryption = host, tc.tls, tc.enc
+			cfg.Auth, cfg.Username = AuthKerberos, user+"@"+realm
+			if kdc := os.Getenv("GOPSRP_KRB_KDC"); kdc != "" {
+				cfg.Kerberos.KDCs = []string{kdc}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			pool, err := Open(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close(ctx)
+			res, err := pool.PowerShell().AddScript(`param([securestring]$s, $b) "$([Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))) $($b.Length) $(whoami)"`).
+				AddParameter("s", clixml.SecureString("kéy")).AddParameter("b", make([]byte, 300000)).Invoke(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := res.Output[0].(string); !strings.HasPrefix(got, "kéy 300000 ") {
+				t.Fatalf("output %q", got)
+			}
+		})
+	}
+}
