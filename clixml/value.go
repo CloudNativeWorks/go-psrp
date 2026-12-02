@@ -88,11 +88,11 @@ func (g GUID) String() string {
 type ListKind int
 
 const (
-	NoList ListKind = iota
-	List            // LST
-	Enumerable      // IE
-	Stack           // STK
-	Queue           // QUE
+	NoList     ListKind = iota
+	List                // LST
+	Enumerable          // IE
+	Stack               // STK
+	Queue               // QUE
 )
 
 // Property is a named member of an Object.

@@ -2,9 +2,9 @@ package clixml
 
 import (
 	"encoding/base64"
-	"maps"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"slices"
