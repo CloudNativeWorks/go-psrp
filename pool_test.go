@@ -1,0 +1,179 @@
+package psrp
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/CloudNativeWorks/go-psrp/clixml"
+)
+
+// The messages a pool and a pipeline send are byte-for-byte what pypsrp
+// sends (captured from a pypsrp session against Windows Server 2022).
+func TestMessagesMatchPypsrp(t *testing.T) {
+	for _, tc := range []struct {
+		file string
+		v    *clixml.Object
+	}{
+		{"pypsrp-session-capability.xml", sessionCapability()},
+		{"pypsrp-init-runspacepool.xml", initRunspacePool()},
+		{"pypsrp-create-pipeline-get-item.xml", createPipeline([]*command{{text: "Get-Item", args: []arg{{"Path", `C:\Windows`}}}}, true, false)},
+	} {
+		want, err := os.ReadFile("testdata/" + tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := clixml.Marshal(tc.v, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("%s differs\n got: %s\nwant: %s", tc.file, got, want)
+		}
+	}
+}
+
+func openFake(t *testing.T) (*fakeServer, *RunspacePool, context.Context) {
+	f, cfg := newFakeServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, pool, ctx
+}
+
+func TestFakeOpenAndClose(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	if pool.ProtocolVersion != "2.3" {
+		t.Fatalf("protocol %q", pool.ProtocolVersion)
+	}
+	if v, _ := pool.PSVersionTable.Lookup("PSVersion"); v != clixml.Version("5.1.0.0") {
+		t.Fatalf("PSVersion %v", v)
+	}
+	if err := pool.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !f.deleted {
+		t.Fatal("shell not deleted")
+	}
+	if err := pool.Close(ctx); err != nil {
+		t.Fatal("second Close:", err)
+	}
+}
+
+func TestFakeOutputAndInput(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	res, err := pool.PowerShell().AddCommand("Write-Output").AddArgument("a").AddArgument(int32(2)).Invoke(ctx, true, []byte{9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Output) != 4 || res.Output[0] != "a" || res.Output[1] != int32(2) || res.Output[2] != true {
+		t.Fatalf("output %#v", res.Output)
+	}
+}
+
+// A 1 MB answer arrives in fragments spread over several Receives.
+func TestFakeFragmentedOutput(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	f.perReceive = 1
+	res, err := pool.PowerShell().AddCommand("Get-Big").AddArgument(int32(1 << 20)).Invoke(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := res.Output[0].(string); len(s) != 1<<20 || strings.Trim(s, "y") != "" {
+		t.Fatalf("got %d bytes", len(s))
+	}
+}
+
+// A 2 MB argument does not fit one envelope: the rest of the fragments
+// follow the Command with Send.
+func TestFakeFragmentedInput(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	big := strings.Repeat("z", 2<<20)
+	res, err := pool.PowerShell().AddCommand("Write-Output").AddArgument(big).Invoke(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output[0] != big {
+		t.Fatal("argument came back different")
+	}
+	sends := 0
+	for _, a := range f.requests {
+		if a == "Send" {
+			sends++
+		}
+	}
+	if sends < 3 {
+		t.Fatalf("expected several Sends, got %d (%v)", sends, f.requests)
+	}
+}
+
+func TestFakeSecureStringExchangesKeys(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	res, err := pool.PowerShell().AddCommand("Echo-Secure").AddArgument(clixml.SecureString("p\u00e4ss")).Invoke(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output[0] != "plain:p\u00e4ss" {
+		t.Fatalf("output %#v", res.Output)
+	}
+}
+
+func TestFakeErrors(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	res, err := pool.PowerShell().AddCommand("Write-Error").Invoke(ctx)
+	if err != nil || len(res.Errors) != 1 || res.Errors[0].Message != "bad thing" || res.Errors[0].Category != "ObjectNotFound" {
+		t.Fatalf("non-terminating: %v %+v", err, res)
+	}
+	_, err = pool.PowerShell().AddCommand("Throw").Invoke(ctx)
+	var pe *PipelineError
+	if !errors.As(err, &pe) || pe.Record.FullyQualifiedErrorID != "Broke,Fake" {
+		t.Fatalf("terminating: %v", err)
+	}
+	if _, err := pool.PowerShell().Invoke(ctx); err == nil {
+		t.Fatal("empty pipeline accepted")
+	}
+	if _, err := pool.PowerShell().AddParameter("x", 1).Invoke(ctx); err == nil {
+		t.Fatal("parameter without a command accepted")
+	}
+}
+
+// Receive timeouts from the server are polled through.
+func TestFakeServerTimeoutsArePolled(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	res, err := pool.PowerShell().AddCommand("Wait").Invoke(ctx)
+	if err != nil || res.Output[0] != "waited" {
+		t.Fatalf("%v %#v", err, res)
+	}
+}
+
+func TestFakeCancelStopsThePipeline(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	// The fake answers an idle Receive at once with a timeout fault, so the
+	// client polls until the deadline.
+	_, err := pool.PowerShell().AddCommand("Hang").Invoke(cctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.signals) == 0 || !strings.HasSuffix(f.signals[0], "ctrl_c") {
+		t.Fatalf("no stop signal: %v", f.signals)
+	}
+}
+
+func TestFakeWrongPassword(t *testing.T) {
+	_, cfg := newFakeServer(t)
+	cfg.Password = "wrong"
+	_, err := Open(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("err = %v", err)
+	}
+}

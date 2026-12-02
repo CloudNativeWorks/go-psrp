@@ -1,0 +1,356 @@
+package psrp
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/CloudNativeWorks/go-psrp/clixml"
+	"github.com/CloudNativeWorks/go-psrp/internal/psrpmsg"
+)
+
+// fakeServer plays a WinRM listener with a tiny PowerShell behind it, so
+// the pool and pipeline logic can be tested without Windows. It speaks
+// plain HTTP with Basic authentication.
+type fakeServer struct {
+	t  *testing.T
+	mu sync.Mutex
+
+	rpid     [16]byte
+	shellID  string
+	pool     [][]byte // pending stream chunks of the pool
+	cmds     map[string]*fakeCmd
+	frag     psrpmsg.Fragmenter
+	poolDef  psrpmsg.Defragmenter
+	cipher   *sessionCipher
+	requests []string // actions in order
+	signals  []string
+	deleted  bool
+	// perReceive caps the stream elements of one Receive answer.
+	perReceive int
+}
+
+type fakeCmd struct {
+	pid      [16]byte
+	name     string
+	args     []any
+	input    []any
+	inputEnd bool
+	noInput  bool
+	chunks   [][]byte
+	timeouts int // Receives to answer with a timeout fault first
+	started  bool
+	finished bool
+	hang     bool
+	def      psrpmsg.Defragmenter
+}
+
+func newFakeServer(t *testing.T) (*fakeServer, Config) {
+	f := &fakeServer{t: t, cmds: map[string]*fakeCmd{}, perReceive: 3}
+	f.frag.MaxSize = 100000
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+	var p int
+	fmt.Sscan(port, &p)
+	return f, Config{Host: host, Port: p, Auth: AuthBasic, Username: "u", Password: "p", Encryption: EncryptNever}
+}
+
+type fakeReq struct {
+	Header struct {
+		Action    string `xml:"Action"`
+		MessageID string `xml:"MessageID"`
+		Selectors []struct {
+			Name  string `xml:"Name,attr"`
+			Value string `xml:",chardata"`
+		} `xml:"SelectorSet>Selector"`
+	} `xml:"Header"`
+	Body struct {
+		Creation string `xml:"Shell>creationXml"`
+		Command  struct {
+			ID   string `xml:"CommandId,attr"`
+			Args string `xml:"Arguments"`
+		} `xml:"CommandLine"`
+		Send struct {
+			Stream struct {
+				Name string `xml:"Name,attr"`
+				ID   string `xml:"CommandId,attr"`
+				Data string `xml:",chardata"`
+			} `xml:"Stream"`
+		} `xml:"Send"`
+		Receive struct {
+			Stream struct {
+				ID string `xml:"CommandId,attr"`
+			} `xml:"DesiredStream"`
+		} `xml:"Receive"`
+		Signal struct {
+			ID   string `xml:"CommandId,attr"`
+			Code string `xml:"Code"`
+		} `xml:"Signal"`
+	} `xml:"Body"`
+}
+
+func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if u, p, ok := r.BasicAuth(); !ok || u != "u" || p != "p" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	var req fakeReq
+	if err := xml.Unmarshal(body, &req); err != nil {
+		f.t.Errorf("fake server: bad request: %v", err)
+		w.WriteHeader(400)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	action := req.Header.Action[strings.LastIndexByte(req.Header.Action, '/')+1:]
+	f.requests = append(f.requests, action)
+	reply := func(inner string) {
+		w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
+		fmt.Fprintf(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Header><a:RelatesTo>%s</a:RelatesTo></s:Header><s:Body>%s</s:Body></s:Envelope>`, req.Header.MessageID, inner)
+	}
+	switch action {
+	case "Create":
+		f.shellID = "FAKE-SHELL"
+		raw, _ := base64.StdEncoding.DecodeString(req.Body.Creation)
+		msgs, err := f.poolDef.Feed(raw)
+		if err != nil || len(msgs) != 2 {
+			f.t.Errorf("fake server: creation messages: %v %d", err, len(msgs))
+		}
+		m, _ := psrpmsg.Unmarshal(msgs[0])
+		f.rpid = m.RPID
+		f.queuePool(psrpmsg.SessionCapability, `<Obj RefId="0"><MS><Version N="protocolversion">2.3</Version><Version N="PSVersion">2.0</Version><Version N="SerializationVersion">1.1.0.1</Version></MS></Obj>`)
+		f.queuePool(psrpmsg.ApplicationPrivateData, `<Obj RefId="0"><MS><Obj N="ApplicationPrivateData" RefId="1"><TN RefId="0"><T>System.Management.Automation.PSPrimitiveDictionary</T><T>System.Collections.Hashtable</T><T>System.Object</T></TN><DCT><En><S N="Key">PSVersionTable</S><Obj N="Value" RefId="2"><TNRef RefId="0" /><DCT><En><S N="Key">PSVersion</S><Version N="Value">5.1.0.0</Version></En></DCT></Obj></En></DCT></Obj></MS></Obj>`)
+		f.queuePool(psrpmsg.RunspacePoolState, `<Obj RefId="0"><MS><I32 N="RunspaceState">2</I32></MS></Obj>`)
+		reply(`<rsp:Shell><rsp:ShellId>FAKE-SHELL</rsp:ShellId></rsp:Shell>`)
+	case "Receive":
+		id := req.Body.Receive.Stream.ID
+		var queue *[][]byte
+		done := false
+		if id == "" {
+			queue = &f.pool
+		} else {
+			c := f.cmds[id]
+			if c == nil {
+				f.t.Errorf("fake server: receive for unknown command %s", id)
+				return
+			}
+			if c.timeouts > 0 {
+				c.timeouts--
+				f.timeout(w, req.Header.MessageID)
+				return
+			}
+			f.run(c)
+			queue = &c.chunks
+			done = c.finished
+		}
+		if len(*queue) == 0 && !done {
+			f.timeout(w, req.Header.MessageID)
+			return
+		}
+		n := min(len(*queue), f.perReceive)
+		var b strings.Builder
+		b.WriteString("<rsp:ReceiveResponse>")
+		for _, ch := range (*queue)[:n] {
+			fmt.Fprintf(&b, `<rsp:Stream Name="stdout" CommandId="%s">%s</rsp:Stream>`, id, base64.StdEncoding.EncodeToString(ch))
+		}
+		*queue = (*queue)[n:]
+		if id != "" && done && len(*queue) == 0 {
+			fmt.Fprintf(&b, `<rsp:CommandState CommandId="%s" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done"/>`, id)
+		}
+		b.WriteString("</rsp:ReceiveResponse>")
+		reply(b.String())
+	case "Command":
+		raw, _ := base64.StdEncoding.DecodeString(req.Body.Command.Args)
+		c := &fakeCmd{}
+		msgs, err := c.def.Feed(raw)
+		if err != nil {
+			f.t.Errorf("fake server: command: %v", err)
+		}
+		f.cmds[req.Body.Command.ID] = c
+		for _, m := range msgs {
+			f.commandMessage(c, m)
+		}
+		reply(`<rsp:CommandResponse><rsp:CommandId>` + req.Body.Command.ID + `</rsp:CommandId></rsp:CommandResponse>`)
+	case "Send":
+		raw, _ := base64.StdEncoding.DecodeString(req.Body.Send.Stream.Data)
+		if id := req.Body.Send.Stream.ID; id != "" {
+			c := f.cmds[id]
+			msgs, err := c.def.Feed(raw)
+			if err != nil {
+				f.t.Errorf("fake server: send: %v", err)
+			}
+			for _, m := range msgs {
+				f.commandMessage(c, m)
+			}
+		} else {
+			msgs, _ := f.poolDef.Feed(raw)
+			for _, raw := range msgs {
+				m, _ := psrpmsg.Unmarshal(raw)
+				if m.Type == psrpmsg.PublicKey {
+					f.answerPublicKey(m.Data)
+				}
+			}
+		}
+		reply(`<rsp:SendResponse/>`)
+	case "Signal":
+		f.signals = append(f.signals, req.Body.Signal.Code)
+		if c := f.cmds[req.Body.Signal.ID]; c != nil && strings.HasSuffix(req.Body.Signal.Code, "ctrl_c") {
+			c.hang = false
+			f.finish(c, `<Obj RefId="0"><MS><I32 N="PipelineState">3</I32></MS></Obj>`)
+		}
+		reply(`<rsp:SignalResponse/>`)
+	case "Delete":
+		f.deleted = true
+		reply("")
+	default:
+		f.t.Errorf("fake server: unexpected action %s", action)
+	}
+}
+
+func (f *fakeServer) timeout(w http.ResponseWriter, id string) {
+	w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
+	w.WriteHeader(500)
+	fmt.Fprintf(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd" xmlns:f="http://schemas.microsoft.com/wbem/wsman/1/wsmanfault"><s:Header><a:RelatesTo>%s</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang="">The WS-Management service cannot complete the operation within the time specified in OperationTimeout.</s:Text></s:Reason><s:Detail><f:WSManFault Code="2150858793" Machine="fake"><f:Message>timed out</f:Message></f:WSManFault></s:Detail></s:Fault></s:Body></s:Envelope>`, id)
+}
+
+func (f *fakeServer) message(typ uint32, pid [16]byte, data string) []byte {
+	m := psrpmsg.Message{Destination: psrpmsg.ToClient, Type: typ, RPID: f.rpid, PID: pid, Data: append([]byte("\xef\xbb\xbf"), data...)}
+	return m.Marshal()
+}
+
+func (f *fakeServer) queuePool(typ uint32, data string) {
+	f.pool = append(f.pool, f.frag.Fragment(f.message(typ, [16]byte{}, data))...)
+}
+
+func (f *fakeServer) queue(c *fakeCmd, typ uint32, data string) {
+	c.chunks = append(c.chunks, f.frag.Fragment(f.message(typ, c.pid, data))...)
+}
+
+func (f *fakeServer) finish(c *fakeCmd, state string) {
+	f.queue(c, psrpmsg.PipelineState, state)
+	c.finished = true
+}
+
+func (f *fakeServer) decode(data []byte) any {
+	var ci clixml.Cipher
+	if f.cipher != nil {
+		ci = f.cipher
+	}
+	v, err := clixml.Unmarshal(data, ci)
+	if err != nil {
+		f.t.Errorf("fake server: decode %q: %v", data, err)
+	}
+	return v
+}
+
+func (f *fakeServer) encode(v any) string {
+	var ci clixml.Cipher
+	if f.cipher != nil {
+		ci = f.cipher
+	}
+	b, err := clixml.Marshal(v, ci)
+	if err != nil {
+		f.t.Errorf("fake server: encode: %v", err)
+	}
+	return string(b)
+}
+
+func (f *fakeServer) commandMessage(c *fakeCmd, raw []byte) {
+	m, _ := psrpmsg.Unmarshal(raw)
+	switch m.Type {
+	case psrpmsg.CreatePipeline:
+		c.pid = m.PID
+		o := f.decode(m.Data).(*clixml.Object)
+		noInput, _ := o.Property("NoInput")
+		c.noInput = noInput == true
+		cmd := o.Object("PowerShell").Object("Cmds").Items[0].(*clixml.Object)
+		c.name = cmd.String("Cmd")
+		for _, a := range cmd.Object("Args").Items {
+			v, _ := a.(*clixml.Object).Property("V")
+			c.args = append(c.args, v)
+		}
+		if c.name == "Wait" {
+			c.timeouts = 2
+		}
+	case psrpmsg.PipelineInput:
+		c.input = append(c.input, f.decode(m.Data))
+	case psrpmsg.EndOfPipelineInput:
+		c.inputEnd = true
+	}
+}
+
+// run produces the command's output once its input is complete.
+func (f *fakeServer) run(c *fakeCmd) {
+	if c.started || (!c.noInput && !c.inputEnd) {
+		return
+	}
+	c.started = true
+	ok := `<Obj RefId="0"><MS><I32 N="PipelineState">4</I32></MS></Obj>`
+	switch c.name {
+	case "Write-Output":
+		for _, v := range append(slices.Clone(c.args), c.input...) {
+			f.queue(c, psrpmsg.PipelineOutput, f.encode(v))
+		}
+		f.finish(c, ok)
+	case "Get-Big":
+		n := c.args[0].(int32)
+		f.queue(c, psrpmsg.PipelineOutput, f.encode(strings.Repeat("y", int(n))))
+		f.finish(c, ok)
+	case "Echo-Secure":
+		s := c.args[0].(clixml.SecureString)
+		f.queue(c, psrpmsg.PipelineOutput, f.encode("plain:"+string(s)))
+		f.finish(c, ok)
+	case "Write-Error":
+		f.queue(c, psrpmsg.ErrorRecord, `<Obj RefId="0"><TN RefId="0"><T>System.Management.Automation.ErrorRecord</T><T>System.Object</T></TN><ToString>bad thing</ToString><MS><S N="FullyQualifiedErrorId">Bad,Fake</S><I32 N="ErrorCategory_Category">13</I32></MS></Obj>`)
+		f.finish(c, ok)
+	case "Throw":
+		f.finish(c, `<Obj RefId="0"><MS><I32 N="PipelineState">5</I32><Obj N="ExceptionAsErrorRecord" RefId="1"><TN RefId="0"><T>System.Management.Automation.ErrorRecord</T><T>System.Object</T></TN><ToString>it broke</ToString><MS><S N="FullyQualifiedErrorId">Broke,Fake</S></MS></Obj></MS></Obj>`)
+	case "Wait":
+		f.queue(c, psrpmsg.PipelineOutput, f.encode("waited"))
+		f.finish(c, ok)
+	case "Hang":
+		c.hang = true
+	default:
+		f.finish(c, fmt.Sprintf(`<Obj RefId="0"><MS><I32 N="PipelineState">5</I32><Obj N="ExceptionAsErrorRecord" RefId="1"><ToString>The term '%s' is not recognized</ToString><MS><S N="FullyQualifiedErrorId">CommandNotFoundException</S></MS></Obj></MS></Obj>`, c.name))
+	}
+}
+
+// answerPublicKey plays the server side of the key exchange.
+func (f *fakeServer) answerPublicKey(data []byte) {
+	o := f.decode(data).(*clixml.Object)
+	blob, _ := base64.StdEncoding.DecodeString(o.String("PublicKey"))
+	if len(blob) != 20+256 || !bytes.Equal(blob[:12], []byte{6, 2, 0, 0, 0, 0xa4, 0, 0, 'R', 'S', 'A', '1'}) {
+		f.t.Errorf("fake server: public key blob header %x", blob[:12])
+		return
+	}
+	mod := slices.Clone(blob[20:])
+	slices.Reverse(mod)
+	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(mod), E: int(binary.LittleEndian.Uint32(blob[16:20]))}
+	key := make([]byte, 32)
+	rand.Read(key)
+	enc, err := rsa.EncryptPKCS1v15(rand.Reader, pub, key) //nolint:staticcheck // protocol
+	if err != nil {
+		f.t.Errorf("fake server: %v", err)
+		return
+	}
+	slices.Reverse(enc)
+	simple := append([]byte{1, 2, 0, 0, 0x10, 0x66, 0, 0, 0, 0xa4, 0, 0}, enc...)
+	f.queuePool(psrpmsg.EncryptedSessionKey, `<Obj RefId="0"><MS><S N="EncryptedSessionKey">`+base64.StdEncoding.EncodeToString(simple)+`</S></MS></Obj>`)
+	block, _ := aes.NewCipher(key)
+	f.cipher = &sessionCipher{block: block}
+}
