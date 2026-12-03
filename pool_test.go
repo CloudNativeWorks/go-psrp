@@ -22,6 +22,7 @@ func TestMessagesMatchPypsrp(t *testing.T) {
 		{"pypsrp-session-capability.xml", sessionCapability()},
 		{"pypsrp-init-runspacepool.xml", initRunspacePool()},
 		{"pypsrp-create-pipeline-get-item.xml", createPipeline([]*command{{text: "Get-Item", args: []arg{{"Path", `C:\Windows`}}}}, true, false)},
+		{"pypsrp-get-command-metadata.xml", commandMetadataRequest(CommandQuery{Types: CommandAll})},
 	} {
 		want, err := os.ReadFile("testdata/" + tc.file)
 		if err != nil {
@@ -207,5 +208,54 @@ func TestFakeConcurrentSecureStrings(t *testing.T) {
 	}
 	if keys != 1 {
 		t.Fatalf("%d public keys sent, want 1", keys)
+	}
+}
+
+// GET_COMMAND_METADATA starts a pipeline whose first output is the count
+// and the rest describe one command each (replies captured from a JEA
+// endpoint on Windows Server 2022).
+func TestFakeCommandMetadata(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	md, err := pool.GetCommandMetadata(ctx, CommandQuery{Names: []string{"Get-*"}, Types: CommandFunction | CommandCmdlet, Modules: []string{"M"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(md) != 1 {
+		t.Fatalf("got %d commands", len(md))
+	}
+	m := md[0]
+	if m.Name != "Get-GoPsrpBytes" || m.CommandType != "Function" || m.Parameters["Data"] != "System.Byte[]" || m.Parameters["Verbose"] != "System.Management.Automation.SwitchParameter" {
+		t.Fatalf("metadata %+v", m)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var req *clixml.Object
+	for _, c := range f.cmds {
+		if c.meta != nil {
+			req = c.meta
+		}
+	}
+	if req == nil {
+		t.Fatal("no request seen")
+	}
+	if v, _ := req.Property("CommandType"); v != int32(10) {
+		t.Fatalf("command type %v", v)
+	}
+	if names := req.Object("Name").Items; len(names) != 1 || names[0] != "Get-*" {
+		t.Fatalf("names %v", names)
+	}
+	if ns := req.Object("Namespace"); ns == nil || len(ns.Items) != 1 || ns.Items[0] != "M" {
+		t.Fatalf("namespace %v", ns)
+	}
+}
+
+func TestCommandTypeString(t *testing.T) {
+	for _, tc := range []struct {
+		t    CommandType
+		want string
+	}{{CommandDefault, "Alias, Function, Filter, Cmdlet"}, {CommandAll, "All"}, {CommandApplication, "Application"}, {0, "0"}} {
+		if got := tc.t.String(); got != tc.want {
+			t.Errorf("%d: %q", tc.t, got)
+		}
 	}
 }

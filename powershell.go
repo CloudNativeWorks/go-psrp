@@ -42,6 +42,14 @@ type PowerShell struct {
 	cmds         []*command
 	err          error
 	addToHistory bool
+	special      *specialStart
+}
+
+// specialStart replaces CREATE_PIPELINE with another pipeline-starting
+// message, e.g. GET_COMMAND_METADATA.
+type specialStart struct {
+	typ uint32
+	obj *clixml.Object
 }
 
 // AddCommand appends a command (cmdlet, function or alias) to the pipeline.
@@ -254,7 +262,7 @@ func (ps *PowerShell) validate() error {
 	if ps.err != nil {
 		return ps.err
 	}
-	if len(ps.cmds) == 0 {
+	if len(ps.cmds) == 0 && ps.special == nil {
 		return errors.New("psrp: the pipeline has no command")
 	}
 	return nil
@@ -262,11 +270,15 @@ func (ps *PowerShell) validate() error {
 
 func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (string, error) {
 	p := ps.pool
-	data, err := p.marshal(createPipeline(ps.cmds, len(input) == 0, ps.addToHistory))
+	typ, obj := psrpmsg.CreatePipeline, createPipeline(ps.cmds, len(input) == 0, ps.addToHistory)
+	if ps.special != nil {
+		typ, obj = ps.special.typ, ps.special.obj
+	}
+	data, err := p.marshal(obj)
 	if err != nil {
 		return "", err
 	}
-	msgs := [][]byte{p.message(psrpmsg.CreatePipeline, pid, data)}
+	msgs := [][]byte{p.message(typ, pid, data)}
 	for _, in := range input {
 		d, err := p.marshal(in)
 		if err != nil {

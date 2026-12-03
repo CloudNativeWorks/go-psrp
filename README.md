@@ -101,6 +101,19 @@ for ev, err := range pool.PowerShell().AddCommand("Get-ChildItem").AddParameter(
 }
 ```
 
+### What an endpoint offers
+
+`GetCommandMetadata` asks the session which commands it exposes, with
+each parameter and its type, the way `Import-PSSession` does. On a JEA
+endpoint it lists exactly what the role capabilities allow:
+
+```go
+cmds, err := pool.GetCommandMetadata(ctx, psrp.CommandQuery{Names: []string{"*-Certificate"}})
+for _, c := range cmds {
+	fmt.Println(c.CommandType, c.Name, c.Parameters)
+}
+```
+
 ### Errors
 
 - Non-terminating errors are in `Result.Errors` (`*psrp.ErrorRecord`).
@@ -130,7 +143,11 @@ v, ok := o.Property("Length")
 - JEA endpoints run in `NoLanguage` mode: use `AddCommand`; the server
   refuses `AddScript`.
 - Commands the role capability does not expose fail with
-  `CommandNotFoundException`.
+  `CommandNotFoundException`; `GetCommandMetadata` lists the ones it does.
+- A `RestrictedRemoteServer` session replaces some cmdlets with proxies
+  that take fewer parameters (its `Measure-Object` has no `-Sum`).
+- Functions defined in a role capability run in FullLanguage mode, so
+  they can take typed parameters such as `byte[]` and `SecureString`.
 - The client declares no host, so commands that prompt (`Read-Host`,
   confirmations) fail instead of hanging; pass `-Confirm:$false` where
   needed.
@@ -165,6 +182,7 @@ Live tests run against a real host when these are set:
 |---|---|
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM tests over HTTP and HTTPS |
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests |
+| `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |
 
 They have been run against Windows Server 2022 (PowerShell 5.1).
 

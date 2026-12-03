@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -55,6 +56,7 @@ type fakeCmd struct {
 	started  bool
 	finished bool
 	hang     bool
+	meta     *clixml.Object // a GET_COMMAND_METADATA request
 	def      psrpmsg.Defragmenter
 }
 
@@ -287,6 +289,11 @@ func (f *fakeServer) commandMessage(c *fakeCmd, raw []byte) {
 		if c.name == "Wait" {
 			c.timeouts = 2
 		}
+	case psrpmsg.GetCommandMetadata:
+		c.pid = m.PID
+		c.noInput = true
+		c.name = "<metadata>"
+		c.meta = f.decode(m.Data).(*clixml.Object)
 	case psrpmsg.PipelineInput:
 		c.input = append(c.input, f.decode(m.Data))
 	case psrpmsg.EndOfPipelineInput:
@@ -325,6 +332,15 @@ func (f *fakeServer) run(c *fakeCmd) {
 		f.finish(c, ok)
 	case "Hang":
 		c.hang = true
+	case "<metadata>":
+		for _, file := range []string{"server-command-metadata-count.xml", "server-command-metadata-function.xml"} {
+			b, err := os.ReadFile("testdata/" + file)
+			if err != nil {
+				f.t.Error(err)
+			}
+			f.queue(c, psrpmsg.PipelineOutput, string(b))
+		}
+		f.finish(c, ok)
 	default:
 		f.finish(c, fmt.Sprintf(`<Obj RefId="0"><MS><I32 N="PipelineState">5</I32><Obj N="ExceptionAsErrorRecord" RefId="1"><ToString>The term '%s' is not recognized</ToString><MS><S N="FullyQualifiedErrorId">CommandNotFoundException</S></MS></Obj></MS></Obj>`, c.name))
 	}
