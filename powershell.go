@@ -231,6 +231,17 @@ func (ps *PowerShell) Events(ctx context.Context, input ...any) iter.Seq2[Event,
 				return
 			}
 			for _, m := range msgs {
+				if m.Type == psrpmsg.PipelineHostCall || m.Type == psrpmsg.RunspacePoolHostCall {
+					hostCmd := cmdID
+					if m.Type == psrpmsg.RunspacePoolHostCall {
+						hostCmd = ""
+					}
+					if err := p.hostCall(ctx, m, hostCmd); err != nil {
+						yield(Event{}, err)
+						return
+					}
+					continue
+				}
 				ev, state, err := ps.decode(m)
 				if err != nil {
 					yield(Event{}, err)
@@ -270,7 +281,7 @@ func (ps *PowerShell) validate() error {
 
 func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (string, error) {
 	p := ps.pool
-	typ, obj := psrpmsg.CreatePipeline, createPipeline(ps.cmds, len(input) == 0, ps.addToHistory)
+	typ, obj := psrpmsg.CreatePipeline, createPipeline(ps.cmds, len(input) == 0, ps.addToHistory, p.cfg.HostUI != nil)
 	if ps.special != nil {
 		typ, obj = ps.special.typ, ps.special.obj
 	}
@@ -384,8 +395,6 @@ func (ps *PowerShell) decode(m *psrpmsg.Message) (*Event, *error, error) {
 			return nil, nil, nil
 		}
 		return nil, &res, nil
-	case psrpmsg.PipelineHostCall:
-		return nil, nil, errors.New("psrp: the command asked for host interaction (Read-Host, a prompt), which this client does not offer")
 	default:
 		if _, err := p.poolMessage(m); err != nil {
 			return nil, nil, err

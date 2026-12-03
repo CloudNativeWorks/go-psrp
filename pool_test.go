@@ -20,8 +20,8 @@ func TestMessagesMatchPypsrp(t *testing.T) {
 		v    *clixml.Object
 	}{
 		{"pypsrp-session-capability.xml", sessionCapability()},
-		{"pypsrp-init-runspacepool.xml", initRunspacePool()},
-		{"pypsrp-create-pipeline-get-item.xml", createPipeline([]*command{{text: "Get-Item", args: []arg{{"Path", `C:\Windows`}}}}, true, false)},
+		{"pypsrp-init-runspacepool.xml", initRunspacePool(1, 1, false)},
+		{"pypsrp-create-pipeline-get-item.xml", createPipeline([]*command{{text: "Get-Item", args: []arg{{"Path", `C:\Windows`}}}}, true, false, false)},
 		{"pypsrp-get-command-metadata.xml", commandMetadataRequest(CommandQuery{Types: CommandAll})},
 	} {
 		want, err := os.ReadFile("testdata/" + tc.file)
@@ -257,5 +257,77 @@ func TestCommandTypeString(t *testing.T) {
 		if got := tc.t.String(); got != tc.want {
 			t.Errorf("%d: %q", tc.t, got)
 		}
+	}
+}
+
+type fakeHost struct {
+	HostUIBase
+	line   string
+	err    error
+	writes []HostWrite
+}
+
+func (h *fakeHost) ReadLine(context.Context) (string, error) { return h.line, h.err }
+func (h *fakeHost) Write(_ context.Context, w HostWrite)     { h.writes = append(h.writes, w) }
+
+// A host call is answered on the pipeline's "pr" stream; a void call
+// gets no answer. Without a host the server is told so.
+func TestFakeHostCall(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	h := &fakeHost{line: "from the host"}
+	cfg.HostUI = h
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := pool.PowerShell().AddCommand("Ask").Invoke(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Output) != 1 || res.Output[0] != "from the host" {
+		t.Fatalf("output %#v", res.Output)
+	}
+	if len(h.writes) != 1 || h.writes[0].Text != "hello host" || h.writes[0].Kind != HostWriteLine {
+		t.Fatalf("writes %+v", h.writes)
+	}
+	f.mu.Lock()
+	var c *fakeCmd
+	for _, x := range f.cmds {
+		if x.name == "Ask" {
+			c = x
+		}
+	}
+	f.mu.Unlock()
+	if len(c.answers) != 1 || fmt.Sprint(c.streams) != "[pr]" {
+		t.Fatalf("answers %d on streams %v", len(c.answers), c.streams)
+	}
+	if ci, _ := c.answers[0].Property("ci"); ci != int64(7) {
+		t.Fatalf("call id %v", ci)
+	}
+
+	h.err = errors.New("no keyboard")
+	res, err = pool.PowerShell().AddCommand("Ask").Invoke(ctx)
+	if err != nil || res.Output[0] != "refused: no keyboard" {
+		t.Fatalf("refusal: %v %#v", err, res)
+	}
+}
+
+func TestHostInfoMessages(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		o := initRunspacePool(1, 3, host).Object("HostInfo")
+		if v, _ := o.Property("_isHostNull"); v != !host {
+			t.Errorf("host %v: _isHostNull %v", host, v)
+		}
+		if v, _ := o.Property("_useRunspaceHost"); v != !host {
+			t.Errorf("host %v: _useRunspaceHost %v", host, v)
+		}
+		if v, _ := o.Property("_isHostRawUINull"); v != true {
+			t.Errorf("host %v: raw UI %v", host, v)
+		}
+	}
+	if v, _ := initRunspacePool(2, 5, false).Property("MaxRunspaces"); v != int32(5) {
+		t.Fatalf("MaxRunspaces %v", v)
 	}
 }

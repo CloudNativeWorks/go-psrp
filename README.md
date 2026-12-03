@@ -59,8 +59,14 @@ res, err := pool.PowerShell().
 - Long commands: the client keeps polling past the WinRM operation
   timeout; cancelling the context (or breaking out of `Events`) stops the
   pipeline on the server.
+- Host callbacks: `Read-Host`, `-Confirm` and choice prompts,
+  `Get-Credential`, mandatory-parameter prompts and `$Host.UI` output
+  reach your `HostUI` implementation (`Config.HostUI`).
+- `GetCommandMetadata` lists the commands an endpoint offers, with
+  their parameters and types (what `Import-PSSession` uses).
 - Connections are reused, each with its own authentication context;
-  several pipelines can run on one pool at the same time.
+  several pipelines can run on one pool at the same time
+  (`Config.MaxRunspaces` sets how many the server runs at once).
 - No cgo, no external tools.
 
 ## Installation
@@ -114,6 +120,33 @@ for _, c := range cmds {
 }
 ```
 
+### Interactive commands
+
+Without a host the server is told there is none, so `Read-Host` and
+`-Confirm` fail at once instead of waiting. To answer them, give the pool
+a `HostUI`; embed `psrp.HostUIBase` and override what you need:
+
+```go
+type answers struct{ psrp.HostUIBase }
+
+func (answers) PromptForChoice(ctx context.Context, caption, message string,
+	choices []psrp.ChoiceDescription, def int) (int, error) {
+	return 0, nil // "&Yes"
+}
+
+pool, err := psrp.Open(ctx, psrp.Config{ /* ... */ HostUI: answers{}})
+```
+
+An error returned from a method reaches the command as a
+`HostException`.
+
+### Running pipelines in parallel
+
+A pool is safe for concurrent use. The server runs as many pipelines at
+once as `Config.MaxRunspaces` allows (default 1, like PowerShell);
+measured against Windows Server 2022, four 3-second commands took 12.8 s
+with the default and 4.2 s with `MaxRunspaces: 4`.
+
 ### Errors
 
 - Non-terminating errors are in `Result.Errors` (`*psrp.ErrorRecord`).
@@ -148,9 +181,9 @@ v, ok := o.Property("Length")
   that take fewer parameters (its `Measure-Object` has no `-Sum`).
 - Functions defined in a role capability run in FullLanguage mode, so
   they can take typed parameters such as `byte[]` and `SecureString`.
-- The client declares no host, so commands that prompt (`Read-Host`,
-  confirmations) fail instead of hanging; pass `-Confirm:$false` where
-  needed.
+- Without `Config.HostUI` commands that prompt (`Read-Host`,
+  confirmations) fail instead of hanging; pass `-Confirm:$false` or set a
+  `HostUI`.
 
 ## Security notes
 
@@ -163,7 +196,8 @@ v, ok := o.Property("Length")
 ## Not supported (yet)
 
 CredSSP, certificate authentication, Kerberos delegation, disconnecting
-and reconnecting runspace pools, host callbacks, Kerberos message
+and reconnecting runspace pools, the raw console part of the host
+(window size, cursor, `ReadKey`), Kerberos message
 encryption with RC4 keys (use HTTPS for RC4-only accounts), the
 PowerShell 7 SSH transport.
 

@@ -79,6 +79,12 @@ func Open(ctx context.Context, cfg Config) (*RunspacePool, error) {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = cfg.OperationTimeout + 30*time.Second
 	}
+	if cfg.MinRunspaces <= 0 {
+		cfg.MinRunspaces = 1
+	}
+	if cfg.MaxRunspaces < cfg.MinRunspaces {
+		cfg.MaxRunspaces = cfg.MinRunspaces
+	}
 	tr, u, err := cfg.newTransport()
 	if err != nil {
 		return nil, err
@@ -129,7 +135,7 @@ func (p *RunspacePool) marshal(v any) ([]byte, error) {
 
 func (p *RunspacePool) open(ctx context.Context) error {
 	capData, _ := p.marshal(sessionCapability())
-	initData, err := p.marshal(initRunspacePool())
+	initData, err := p.marshal(initRunspacePool(int32(p.cfg.MinRunspaces), int32(p.cfg.MaxRunspaces), p.cfg.HostUI != nil))
 	if err != nil {
 		return err
 	}

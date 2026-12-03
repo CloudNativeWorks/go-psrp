@@ -56,7 +56,9 @@ type fakeCmd struct {
 	started  bool
 	finished bool
 	hang     bool
-	meta     *clixml.Object // a GET_COMMAND_METADATA request
+	meta     *clixml.Object   // a GET_COMMAND_METADATA request
+	answers  []*clixml.Object // PIPELINE_HOST_RESPONSE bodies
+	streams  []string         // Send stream names, in order
 	def      psrpmsg.Defragmenter
 }
 
@@ -192,6 +194,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		raw, _ := base64.StdEncoding.DecodeString(req.Body.Send.Stream.Data)
 		if id := req.Body.Send.Stream.ID; id != "" {
 			c := f.cmds[id]
+			c.streams = append(c.streams, req.Body.Send.Stream.Name)
 			msgs, err := c.def.Feed(raw)
 			if err != nil {
 				f.t.Errorf("fake server: send: %v", err)
@@ -294,6 +297,17 @@ func (f *fakeServer) commandMessage(c *fakeCmd, raw []byte) {
 		c.noInput = true
 		c.name = "<metadata>"
 		c.meta = f.decode(m.Data).(*clixml.Object)
+	case psrpmsg.PipelineHostResponse:
+		resp := f.decode(m.Data).(*clixml.Object)
+		c.answers = append(c.answers, resp)
+		if c.name == "Ask" && len(c.answers) == 1 {
+			mr, _ := resp.Property("mr")
+			if me := resp.Object("me"); me != nil {
+				mr = "refused: " + me.Object("Exception").String("Message")
+			}
+			f.queue(c, psrpmsg.PipelineOutput, f.encode(mr))
+			f.finish(c, `<Obj RefId="0"><MS><I32 N="PipelineState">4</I32></MS></Obj>`)
+		}
 	case psrpmsg.PipelineInput:
 		c.input = append(c.input, f.decode(m.Data))
 	case psrpmsg.EndOfPipelineInput:
@@ -332,6 +346,11 @@ func (f *fakeServer) run(c *fakeCmd) {
 		f.finish(c, ok)
 	case "Hang":
 		c.hang = true
+	case "Ask":
+		// A void call (no answer expected) then ReadLine; the command
+		// finishes when the answer arrives.
+		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">-100</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>WriteLine2</ToString><I32>16</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST><S>hello host</S></LST></Obj></MS></Obj>`)
+		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">7</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadLine</ToString><I32>11</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST /></Obj></MS></Obj>`)
 	case "<metadata>":
 		for _, file := range []string{"server-command-metadata-count.xml", "server-command-metadata-function.xml"} {
 			b, err := os.ReadFile("testdata/" + file)

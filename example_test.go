@@ -79,3 +79,77 @@ func ExamplePowerShell_Events() {
 		}
 	}
 }
+
+// consoleHost answers Read-Host and confirmation prompts from the
+// terminal and prints what the command writes to its host.
+type consoleHost struct {
+	psrp.HostUIBase // refuses everything not overridden below
+}
+
+func (consoleHost) ReadLine(context.Context) (string, error) {
+	var s string
+	_, err := fmt.Scanln(&s)
+	return s, err
+}
+
+func (consoleHost) PromptForChoice(_ context.Context, caption, message string, choices []psrp.ChoiceDescription, def int) (int, error) {
+	fmt.Println(caption + ": " + message)
+	for i, c := range choices {
+		fmt.Printf("  [%d] %s\n", i, c.Label)
+	}
+	n := def
+	_, err := fmt.Scanln(&n)
+	return n, err
+}
+
+func (consoleHost) Write(_ context.Context, w psrp.HostWrite) {
+	fmt.Print(w.Text)
+	if w.Kind != psrp.HostWriteText {
+		fmt.Println()
+	}
+}
+
+// A host lets commands ask questions (Read-Host, -Confirm) instead of
+// failing.
+func ExampleHostUI() {
+	ctx := context.Background()
+	pool, err := psrp.Open(ctx, psrp.Config{
+		Host:     "server.example.com",
+		UseTLS:   true,
+		Username: `EXAMPLE\admin`,
+		Password: os.Getenv("ADMIN_PASSWORD"),
+		HostUI:   consoleHost{},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close(ctx)
+	_, err = pool.PowerShell().AddCommand("Remove-Item").AddParameter("Path", `C:\old`).AddSwitch("Recurse").AddSwitch("Confirm").Invoke(ctx)
+	if err != nil {
+		log.Print(err)
+	}
+}
+
+// List what a JEA endpoint lets the account run.
+func ExampleRunspacePool_GetCommandMetadata() {
+	ctx := context.Background()
+	pool, err := psrp.Open(ctx, psrp.Config{
+		Host:              "server.example.com",
+		UseTLS:            true,
+		Username:          `EXAMPLE\svc-deploy`,
+		Password:          os.Getenv("DEPLOY_PASSWORD"),
+		ConfigurationName: "CertDeploy",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close(ctx)
+	cmds, err := pool.GetCommandMetadata(ctx, psrp.CommandQuery{})
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	for _, c := range cmds {
+		fmt.Println(c.CommandType, c.Name)
+	}
+}

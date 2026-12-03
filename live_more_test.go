@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -149,5 +150,48 @@ func TestLiveKerberosLongRunning(t *testing.T) {
 	res, err = pool.PowerShell().AddCommand("Write-Output").AddArgument("after").Invoke(ctx)
 	if err != nil || res.Output[0] != "after" {
 		t.Fatalf("%v %+v", err, res)
+	}
+}
+
+// With MaxRunspaces n the server runs n pipelines at the same time; with
+// the default of one they wait for each other.
+func TestLiveMaxRunspaces(t *testing.T) {
+	base := liveConfig(t)
+	for _, tc := range []struct {
+		max      int
+		min, top time.Duration
+	}{{1, 8 * time.Second, time.Minute}, {4, 0, 6 * time.Second}} {
+		t.Run(fmt.Sprint("max", tc.max), func(t *testing.T) {
+			cfg := base
+			cfg.MaxRunspaces = tc.max
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			pool, err := Open(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close(ctx)
+			start := time.Now()
+			var wg sync.WaitGroup
+			errs := make(chan error, 4)
+			for range 4 {
+				wg.Go(func() {
+					_, err := pool.PowerShell().AddCommand("Start-Sleep").AddParameter("Seconds", int32(3)).Invoke(ctx)
+					errs <- err
+				})
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			d := time.Since(start)
+			t.Logf("4 x 3 s with MaxRunspaces %d: %v", tc.max, d)
+			if d < tc.min || d > tc.top {
+				t.Fatalf("took %v, want between %v and %v", d, tc.min, tc.top)
+			}
+		})
 	}
 }

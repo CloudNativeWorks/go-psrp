@@ -111,6 +111,14 @@ type Config struct {
 	// Dial replaces the network dialer (proxies, tests).
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 
+	// MinRunspaces and MaxRunspaces size the runspace pool on the server
+	// (default 1 and 1). With MaxRunspaces n, n pipelines run at the same
+	// time; more wait on the server for a free runspace.
+	MinRunspaces, MaxRunspaces int
+	// HostUI answers Read-Host, prompts and Get-Credential; nil tells the
+	// server there is no host, so such commands fail instead of waiting.
+	HostUI HostUI
+
 	Logger *slog.Logger
 }
 
