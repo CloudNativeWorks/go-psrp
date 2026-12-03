@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -46,7 +47,7 @@ type RunspacePool struct {
 	shellID string
 
 	mu           sync.Mutex
-	keyMu        sync.Mutex // one key exchange at a time
+	keySem       chan struct{} // one key exchange at a time (see lockKey)
 	frag         psrpmsg.Fragmenter
 	cipher       *sessionCipher
 	pendingKey   *rsa.PrivateKey
@@ -93,6 +94,29 @@ func Open(ctx context.Context, cfg Config) (*RunspacePool, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+// noAnswerError ends a request the server did not answer within
+// RequestTimeout; it is a context.DeadlineExceeded.
+type noAnswerError struct{ after time.Duration }
+
+func (e noAnswerError) Error() string {
+	return fmt.Sprintf("no answer from the server within %v (RequestTimeout)", e.after)
+}
+func (noAnswerError) Unwrap() error { return context.DeadlineExceeded }
+
+// requestContext bounds one request by RequestTimeout, so that running out
+// of it says so rather than a bare deadline.
+func requestContext(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, d, noAnswerError{d})
+}
+
+// closeAfterFailure closes the pool when opening it failed: not bound to
+// ctx (it may be what ended), but at most 15 seconds.
+func (p *RunspacePool) closeAfterFailure(ctx context.Context) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	_ = p.Close(dctx)
 }
 
 // shellConn is what the pool needs of its transport: WSMan's shell
@@ -211,31 +235,39 @@ func (p *RunspacePool) open(ctx context.Context) error {
 	)
 	p.mu.Unlock()
 
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	shellID, err := p.sh.CreateShell(rctx, upper(p.id),
 		[]wsman.Option{{Name: "protocolversion", Value: "2.3", MustComply: true}},
 		base64.StdEncoding.EncodeToString(blobs[0]), p.cfg.IdleTimeout)
 	cancel()
 	if err != nil {
+		if p.mayHaveStarted(err) {
+			// The shell may exist with the id we chose (the answer was
+			// lost): delete it rather than leave it to the idle timeout.
+			dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = p.sh.Delete(dctx, upper(p.id))
+			dcancel()
+		}
 		return fmt.Errorf("psrp: open runspace pool: %w", err)
 	}
 	p.shellID = shellID
 	for _, b := range blobs[1:] {
 		if err := p.send(ctx, "", "stdin", b); err != nil {
-			return err
+			p.closeAfterFailure(ctx)
+			return fmt.Errorf("psrp: open runspace pool: %w", err)
 		}
 	}
 	var defrag psrpmsg.Defragmenter
 	for {
 		msgs, _, err := p.receive(ctx, "", &defrag)
 		if err != nil {
-			_ = p.Close(context.WithoutCancel(ctx))
+			p.closeAfterFailure(ctx)
 			return fmt.Errorf("psrp: open runspace pool: %w", err)
 		}
 		for _, m := range msgs {
 			done, err := p.poolMessage(m)
 			if err != nil {
-				_ = p.Close(context.WithoutCancel(ctx))
+				p.closeAfterFailure(ctx)
 				return err
 			}
 			if done {
@@ -260,7 +292,10 @@ func (p *RunspacePool) poolMessage(m *psrpmsg.Message) (done bool, err error) {
 			if p.ws != nil && versionAtLeast(p.ProtocolVersion, 2, 2) {
 				p.ws.MaxEnvelopeSize = envelopeV22
 				p.mu.Lock()
-				p.frag.MaxSize = p.fragmentSizeFor(envelopeV22)
+				// Fragments stay small enough for a server whose
+				// MaxEnvelopeSizekb was lowered to PowerShell 2.0's 150 KB;
+				// requests pack several of them up to the larger size.
+				p.frag.PackSize = p.fragmentSizeFor(envelopeV22)
 				p.mu.Unlock()
 			}
 		}
@@ -339,14 +374,63 @@ func (p *RunspacePool) unmarshal(data []byte) (any, error) {
 }
 
 func (p *RunspacePool) send(ctx context.Context, commandID, stream string, data []byte) error {
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	p.mu.Lock()
+	small := p.frag.PackSize == 0 && len(data) > p.frag.MaxSize
+	p.mu.Unlock()
+	if small {
+		// Packed before the server was found to take less.
+		if frags := psrpmsg.SplitFragments(data); len(frags) > 1 {
+			return p.sendEach(ctx, commandID, stream, frags)
+		}
+	}
+	err := p.sendOnce(ctx, commandID, stream, data)
+	if !tooLarge(err) {
+		return err
+	}
+	// The server refused the request unread (HTTP 413: its
+	// MaxEnvelopeSizekb is below what was negotiated): send the fragments
+	// one by one, and pack less from now on.
+	frags := psrpmsg.SplitFragments(data)
+	if len(frags) < 2 {
+		return fmt.Errorf("%w (the server's MaxEnvelopeSizekb is below the 150 KB PowerShell needs)", err)
+	}
+	p.mu.Lock()
+	p.frag.PackSize = 0
+	p.mu.Unlock()
+	p.log.Debug("the server refused a large request; sending fragments one by one", "fragments", len(frags))
+	return p.sendEach(ctx, commandID, stream, frags)
+}
+
+func (p *RunspacePool) sendEach(ctx context.Context, commandID, stream string, frags [][]byte) error {
+	for _, f := range frags {
+		if err := p.sendOnce(ctx, commandID, stream, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *RunspacePool) sendOnce(ctx context.Context, commandID, stream string, data []byte) error {
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	return p.sh.Send(rctx, p.shellID, commandID, stream, data)
 }
 
+func (p *RunspacePool) packLimit() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.frag.PackLimit()
+}
+
+// tooLarge reports an HTTP 413 answer: the request was refused unread.
+func tooLarge(err error) bool {
+	var he *transport.HTTPError
+	return errors.As(err, &he) && he.Status == http.StatusRequestEntityTooLarge
+}
+
 // receive runs one Receive and returns the messages it completed.
 func (p *RunspacePool) receive(ctx context.Context, commandID string, defrag *psrpmsg.Defragmenter) ([]*psrpmsg.Message, bool, error) {
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	r, err := p.sh.Receive(rctx, p.shellID, commandID)
 	cancel()
 	if err != nil {
@@ -374,8 +458,10 @@ func (p *RunspacePool) receive(ctx context.Context, commandID string, defrag *ps
 // parameter, input value or host answer holds a SecureString, and when
 // a pipeline's output holds one the server encrypted.
 func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
-	p.keyMu.Lock()
-	defer p.keyMu.Unlock()
+	if err := p.lockKey(ctx); err != nil {
+		return err
+	}
+	defer func() { <-p.keySem }()
 	p.mu.Lock()
 	if p.keyExchanged {
 		p.mu.Unlock()
@@ -407,6 +493,22 @@ func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
 	return nil
 }
 
+// lockKey waits for the key exchange turn, or for ctx.
+func (p *RunspacePool) lockKey(ctx context.Context) error {
+	p.mu.Lock()
+	if p.keySem == nil {
+		p.keySem = make(chan struct{}, 1)
+	}
+	sem := p.keySem
+	p.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("psrp: key exchange: %w", context.Cause(ctx))
+	}
+}
+
 // Close closes the runspace pool on the server and the connections. A
 // disconnected pool is left on the server (only the connections close);
 // Reconnect or Connect first to close it there.
@@ -418,13 +520,23 @@ func (p *RunspacePool) Close(ctx context.Context) error {
 	}
 	p.closed = true
 	disconnected := p.disconnected
+	if p.ps.lifeStop != nil {
+		p.ps.lifeStop()
+	}
 	p.mu.Unlock()
 	p.stopPump()
 	defer p.closeTransport()
 	if p.shellID == "" || disconnected {
 		return nil
 	}
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	if ctx.Err() != nil {
+		// A ctx already over (a deferred Close after a timeout) still
+		// deletes the pool on the server, within 15 seconds.
+		var dcancel context.CancelFunc
+		ctx, dcancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer dcancel()
+	}
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	return p.sh.Delete(rctx, p.shellID)
 }

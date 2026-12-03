@@ -88,3 +88,110 @@ func TestStuckWriteDoesNotBlockDelete(t *testing.T) {
 		t.Fatal("Delete (and so Close) hangs: ctx ended 3 s ago")
 	}
 }
+
+// The acknowledgement of a packet whose sender gave up arrives late: the
+// next packet of that GUID waits for it, so the server never has two of
+// them outstanding and the late ack is not taken for the next one's.
+func TestLateAckIsNotTakenForTheNext(t *testing.T) {
+	clR, srvW := io.Pipe()
+	srvR, clW := io.Pipe()
+	release := make(chan struct{})
+	var mu sync.Mutex
+	outstanding, worst := 0, 0
+	go func() {
+		sc := bufio.NewScanner(srvR)
+		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		first := true
+		for sc.Scan() {
+			var p struct {
+				XMLName xml.Name
+				GUID    string `xml:"PSGuid,attr"`
+			}
+			_ = xml.Unmarshal(sc.Bytes(), &p)
+			mu.Lock()
+			outstanding++
+			worst = max(worst, outstanding)
+			mu.Unlock()
+			ack := func() {
+				mu.Lock()
+				outstanding--
+				mu.Unlock()
+				fmt.Fprintf(srvW, "<%sAck PSGuid='%s' />\n", p.XMLName.Local, p.GUID)
+			}
+			if first {
+				first = false
+				go func() { <-release; ack() }() // the first ack comes late
+				continue
+			}
+			ack()
+		}
+	}()
+	c := New(clR, clW, closerFunc(func() error { _ = clW.Close(); return srvW.Close() }))
+	defer c.Close()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel1()
+	if err := c.Send(ctx1, "", "", "stdin", frag(1, 10)); err == nil {
+		t.Fatal("the first send got an ack it should not have")
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.Send(context.Background(), "", "", "stdin", frag(2, 10)) }()
+	select {
+	case err := <-done:
+		t.Fatalf("the second send finished before the first ack: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second send never finished")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if worst > 1 {
+		t.Fatalf("%d packets outstanding at once", worst)
+	}
+}
+
+// A write the server never takes ends the stream once its ctx is over
+// (half a line cannot be taken back), instead of holding forever.
+func TestStuckWriteEndsTheStream(t *testing.T) {
+	clR, srvW := io.Pipe()
+	_, clW := io.Pipe() // nobody reads what the client writes
+	c := New(clR, clW, closerFunc(func() error { _ = clW.Close(); return srvW.Close() }))
+	c.writeGrace = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := c.Send(ctx, "", "", "stdin", frag(1, 10)); err == nil {
+		t.Fatal("no error")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the stuck write held for %v", took)
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stream was not ended")
+	}
+}
+
+// Closed commands are remembered up to a bound.
+func TestClosedCommandsAreBounded(t *testing.T) {
+	c, _ := startFake(t)
+	ctx := context.Background()
+	for i := range maxClosed + 100 {
+		g := fmt.Sprintf("ab12cd34-0000-0000-0000-%012d", i)
+		if err := c.Signal(ctx, "", g, "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.closed) > maxClosed || len(c.order) > maxClosed {
+		t.Fatalf("%d closed commands remembered", len(c.closed))
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/CloudNativeWorks/go-psrp/clixml"
 	"github.com/CloudNativeWorks/go-psrp/internal/psrpmsg"
+	"github.com/CloudNativeWorks/go-psrp/internal/transport"
 	"github.com/CloudNativeWorks/go-psrp/internal/wsman"
 )
 
@@ -327,7 +328,7 @@ func (ps *PowerShell) InvokeStream(ctx context.Context, input iter.Seq[any]) (*R
 				break
 			}
 			batch = append(batch, v)
-			if size += valueSize(v); size >= pl.pool.frag.MaxSize || len(batch) >= 1000 {
+			if size += valueSize(v); size >= pl.pool.packLimit() || len(batch) >= 1000 {
 				if err = pl.Write(wctx, batch...); err != nil {
 					break
 				}
@@ -394,24 +395,57 @@ func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (
 	first := p.frag.Fragment(msgs[0])
 	var rest [][]byte
 	if len(first) > 1 || len(msgs) > 1 {
-		rest = packFragments(first[1:], p.frag.MaxSize)
+		rest = packFragments(first[1:], p.frag.PackLimit())
 		rest = append(rest, p.frag.Pack(msgs[1:]...)...)
 	}
 	p.mu.Unlock()
 
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	cmdID, err := p.sh.Command(rctx, p.shellID, upper(pid), base64.StdEncoding.EncodeToString(first[0]))
 	cancel()
 	if err != nil {
+		if p.mayHaveStarted(err) {
+			// The request may have reached the server and the answer was
+			// lost (ctx ended, connection dropped): the pipeline would hold
+			// a runspace for good. Its id is ours, so it can be released.
+			p.abandon(ctx, upper(pid))
+		}
 		return "", fmt.Errorf("psrp: start pipeline: %w", err)
 	}
 	for _, b := range rest {
 		if err := p.send(ctx, cmdID, "stdin", b); err != nil {
-			_ = p.signal(context.WithoutCancel(ctx), cmdID, wsman.SignalStop)
+			p.abandon(ctx, cmdID)
 			return "", fmt.Errorf("psrp: send pipeline input: %w", err)
 		}
 	}
 	return cmdID, nil
+}
+
+// mayHaveStarted tells whether a failed request may still have been
+// carried out: anything but an answer from the server (a fault) leaves it
+// open. Out of process, a packet may have gone out while the stream lives
+// (pwsh acknowledges a stop for a pipeline it does not know, measured).
+func (p *RunspacePool) mayHaveStarted(err error) bool {
+	if p.oop != nil {
+		select {
+		case <-p.oop.Done():
+			return false
+		default:
+			return true
+		}
+	}
+	var f *wsman.Fault
+	return !errors.As(err, &f) && !transport.NotSent(err)
+}
+
+// abandon stops a command nobody reads and releases it on the server
+// (best effort, not bound to ctx): a server that does not know the command
+// answers the stop with a fault and nothing more is sent.
+func (p *RunspacePool) abandon(ctx context.Context, cmdID string) {
+	dctx := context.WithoutCancel(ctx)
+	if p.signal(dctx, cmdID, wsman.SignalStop) == nil {
+		_ = p.signal(dctx, cmdID, wsman.SignalTerminate)
+	}
 }
 
 func packFragments(frags [][]byte, max int) [][]byte {

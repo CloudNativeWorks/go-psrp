@@ -230,3 +230,214 @@ func TestPoolWaitAfterClose(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+// A pipeline whose start request reached the server but whose answer was
+// lost (ctx ended) is stopped and released: it would hold a runspace for
+// good. Measured on Server 2022: a cancel storm left 4 of 6 runspaces busy.
+func TestLostStartAnswerReleasesThePipeline(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	f.loseAnswer.Store("Command")
+	pctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	if _, err := pool.PowerShell().AddCommand("Write-Output").AddArgument("x").Invoke(pctx); err == nil {
+		t.Fatal("no error")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var cmd string
+	for id := range f.cmds {
+		cmd = id
+	}
+	if cmd == "" {
+		t.Fatal("the fake never saw the command")
+	}
+	var stopped, terminated bool
+	for i, code := range f.signals {
+		if f.signalIDs[i] == cmd {
+			stopped = stopped || strings.HasSuffix(code, "ctrl_c")
+			terminated = terminated || strings.HasSuffix(code, "terminate")
+		}
+	}
+	if !stopped || !terminated {
+		t.Fatalf("command %s: stopped %v, terminated %v (signals %v %v)", cmd, stopped, terminated, f.signals, f.signalIDs)
+	}
+}
+
+// A shell created with an answer that never came is deleted.
+func TestLostCreateAnswerDeletesTheShell(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	f.loseAnswer.Store("Create")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := Open(ctx, cfg); err == nil {
+		t.Fatal("no error")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.deleted {
+		t.Fatalf("shell not deleted: %v", f.requests)
+	}
+}
+
+// A pool-level host call whose answer is a SecureString needs the key
+// exchange, which reads the same pool stream: the reader must not wait on
+// itself (it hung for the exchange's 2 minutes).
+func TestPoolStreamSecureHostCall(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	cfg.HostUI = &secureHost{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+	if _, err := pool.PowerShell().AddCommand("Ask-PoolSecure").Invoke(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ectx, ecancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		for range pool.UserEvents(ectx) {
+		}
+		ecancel()
+		f.mu.Lock()
+		n := len(f.poolHostAnswers)
+		f.mu.Unlock()
+		if n == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the secure pool host call was not answered within 10 s")
+		}
+	}
+}
+
+type secureHost struct{ HostUIBase }
+
+func (secureHost) ReadLineAsSecureString(context.Context) (clixml.SecureString, error) {
+	return "s3cret", nil
+}
+
+// An availability answer nobody waits for (the caller gave up) is not kept.
+func TestLatePoolCallAnswerIsDropped(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	if _, err := pool.AvailableRunspaces(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool.availability(&clixml.Object{Extended: []clixml.Property{{Name: "ci", Value: int64(999)}, {Name: "SetMinMaxRunspacesResponse", Value: int64(1)}}})
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if len(pool.ps.avail) != 0 || len(pool.ps.calls) != 0 {
+		t.Fatalf("kept: avail %v, calls %v", pool.ps.avail, pool.ps.calls)
+	}
+}
+
+// Close with a ctx that already ended (a deferred Close after a timeout)
+// still deletes the pool on the server.
+func TestCloseWithEndedContextDeletes(t *testing.T) {
+	f, pool, _ := openFake(t)
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = pool.Close(ended)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.deleted {
+		t.Fatalf("not deleted: %v", f.requests)
+	}
+}
+
+// A Connect whose answer is lost hands the pool back (Disconnect): the
+// server would keep it attached to a client that is gone.
+func TestLostConnectAnswerHandsThePoolBack(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Disconnect(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	id := pool.ID()
+	_ = pool.Close(ctx)
+	f.loseAnswer.Store("Connect")
+	cctx, ccancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer ccancel()
+	if _, err := Connect(cctx, cfg, id); err == nil {
+		t.Fatal("no error")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last := f.requests[len(f.requests)-1]
+	if last != "Disconnect" || !f.disconnected {
+		t.Fatalf("requests %v, disconnected %v", f.requests, f.disconnected)
+	}
+}
+
+// A second key exchange waiting behind one the server never answers gives
+// up with its own ctx.
+func TestKeyExchangeWaitFollowsContext(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	f.mu.Lock()
+	f.noKeyAnswer = true
+	f.mu.Unlock()
+	go func() { _ = pool.ExchangeKeys(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := pool.ExchangeKeys(short); err == nil {
+		t.Fatal("no error")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("waited %v for the first exchange", took)
+	}
+}
+
+// A request the server does not answer within RequestTimeout says so,
+// and is still a context.DeadlineExceeded.
+func TestNoAnswerNamesRequestTimeout(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	cfg.RequestTimeout = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+	f.loseAnswer.Store("Command")
+	_, err = pool.PowerShell().AddCommand("Write-Output").AddArgument("x").Invoke(ctx)
+	if err == nil || !strings.Contains(err.Error(), "RequestTimeout") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A server whose MaxEnvelopeSizekb was lowered to 150 refuses the larger
+// requests the protocol handshake allows (HTTP 413, unread): the client
+// sends the fragments one by one, and packs less from then on.
+func TestSmallServerEnvelope(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	f.mu.Lock()
+	f.maxRequest = 160 << 10
+	f.mu.Unlock()
+	big := strings.Repeat("é", 600<<10)
+	res, err := pool.PowerShell().AddCommand("Write-Output").AddArgument(big).Invoke(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Output) != 1 || res.Output[0] != big {
+		t.Fatal("wrong answer")
+	}
+	res, err = pool.PowerShell().AddCommand("Write-Output").AddArgument(big).Invoke(ctx)
+	if err != nil || res.Output[0] != big {
+		t.Fatalf("second: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refused != 1 {
+		t.Fatalf("%d requests refused, want only the first", f.refused)
+	}
+}

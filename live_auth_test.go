@@ -103,15 +103,28 @@ func TestLiveCredSSP(t *testing.T) {
 		}
 		t.Logf("without CredSSP: %s", pe.Record.Message)
 	})
-	t.Run("wrong-password", func(t *testing.T) {
+	t.Run("unknown-user", func(t *testing.T) {
+		// A user that does not exist: a wrong password for the real one
+		// would count towards its lockout in the domain.
 		c := cfg
-		c.Auth, c.Password = AuthCredSSP, "wrong-"+cfg.Password
+		c.Auth, c.Username = AuthCredSSP, noSuchUser(cfg.Username)
 		if _, err := Open(ctx, c); err == nil {
-			t.Fatal("wrong password accepted")
+			t.Fatal("an unknown user was accepted")
 		} else {
 			t.Logf("refused: %v", err)
 		}
 	})
+}
+
+// noSuchUser is a user in the same domain as user that does not exist.
+func noSuchUser(user string) string {
+	if d, _, ok := strings.Cut(user, `\`); ok {
+		return d + `\gopsrp-no-such-user`
+	}
+	if _, realm, ok := strings.Cut(user, "@"); ok {
+		return "gopsrp-no-such-user@" + realm
+	}
+	return "gopsrp-no-such-user"
 }
 
 // TestLiveCredSSPKerberos runs CredSSP with Kerberos inside it. It needs

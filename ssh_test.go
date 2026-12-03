@@ -5,8 +5,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"io"
+	mrand "math/rand/v2"
 	"net"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,5 +130,40 @@ func TestSSHTransport(t *testing.T) {
 	bad.SSH = &SSHOptions{}
 	if _, err := Open(ctx, bad); err == nil {
 		t.Fatal("no host key check accepted")
+	}
+}
+
+// A link that goes silent (no reset, nothing arrives) is noticed by the
+// keepalives and ends every call, instead of holding them until their ctx
+// ends; measured against a real sshd before: a call hung until ctx.
+func TestSSHSilentLinkIsNoticed(t *testing.T) {
+	host, port, hostKey := sshServer(t, "s3cret")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	d := &faultDialer{rnd: mrand.New(mrand.NewPCG(1, 1))}
+	var conn *faultConn
+	cfg := Config{Host: host, Port: port, Username: "tester", Password: "s3cret",
+		SSH: &SSHOptions{HostKeyCallback: ssh.FixedHostKey(hostKey), KeepAlive: 200 * time.Millisecond},
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := d.Dial(ctx, network, addr)
+			conn, _ = c.(*faultConn)
+			return c, err
+		}}
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+	if _, err := pool.PowerShell().AddScript(`1`).Invoke(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn.silent.Store(true)
+	start := time.Now()
+	_, err = pool.PowerShell().AddScript(`2`).Invoke(ctx)
+	if err == nil || !strings.Contains(err.Error(), "keepalive") {
+		t.Fatalf("after %v: %v", time.Since(start), err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("noticed after %v", took)
 	}
 }

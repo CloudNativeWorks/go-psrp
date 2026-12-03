@@ -130,12 +130,7 @@ func (pl *Pipeline) Events(ctx context.Context) iter.Seq2[Event, error] {
 			if !pl.finished && !stopped && !p.isDisconnected() {
 				// Stop the pipeline, then release the command: nobody
 				// reads its end any more.
-				dctx := context.WithoutCancel(ctx)
-				if p.signal(dctx, pl.cmdID, wsman.SignalStop) == nil {
-					// The server answered: release the command too (a
-					// server that did not answer would not answer this).
-					_ = p.signal(dctx, pl.cmdID, wsman.SignalTerminate)
-				}
+				p.abandon(ctx, pl.cmdID)
 			}
 		}()
 		for {

@@ -316,6 +316,13 @@ WinRM only: disconnecting, `ListPools`, `Connect`, `Locale`/`DataLocale`,
 and the WinRM authentication settings. The out-of-process transport has
 no flow control: output nobody reads is held in memory until it is read.
 
+Over SSH the client asks the server every `SSHOptions.KeepAlive` (default
+15 s) whether it still answers; three questions left unanswered close the
+connection, and every call on the pool then fails with "the ssh server did
+not answer 3 keepalives". Without this a link that goes silent (a
+firewall dropping the session, a suspended server) would hold calls until
+their ctx ends.
+
 ### Running programs without PowerShell (WinRS)
 
 ```go
@@ -334,6 +341,14 @@ server reports; measured on Windows Server 2022, a command line that is
 only `cmd /c exit 5` reports 0, while `cmd /c "echo x & exit 5"` reports 5.
 The `psrp` tool runs one with `-winrs program args...` and exits with
 its code.
+
+Programs may run at once in one shell; their starts take turns.
+Measured on Windows Server 2016: when many programs started at the same
+moment, one in a few hundred never saw the end of its stdin (it waited
+for ever) or failed to start with "The handle is invalid"; with starts
+taking turns, none in 1,200. If stdin cannot be delivered, `Exec`
+interrupts the program and returns the error; a program that stops
+reading its input (it ended early) is not an error.
 
 ### Credentials as parameters
 
@@ -414,6 +429,48 @@ A pool is safe for concurrent use. The server runs as many pipelines at
 once as `Config.MaxRunspaces` allows (default 1, like PowerShell);
 measured against Windows Server 2022, four 3-second commands took 12.8 s
 with the default and 4.2 s with `MaxRunspaces: 4`.
+
+Every pipeline being read holds a connection while the server holds its
+Receive (up to `OperationTimeout`). `Config.MaxConnections` (default 32)
+caps the connections; reads may use all but two, kept for starting,
+feeding and stopping pipelines, so a short command next to long-running
+ones answers at once. Reading more pipelines at once than
+`MaxConnections`-2 makes the extra ones take turns.
+
+Output made of many small objects arrives at the pace of round trips:
+measured from a link with 180 ms round trips, about 230 one-kilobyte
+strings per second (pypsrp gets the same); large objects and large
+strings move at line speed.
+
+### When a connection breaks
+
+A request whose answer is lost (the connection drops, or ctx ends while
+it is on the way) may still have been carried out by the server. The
+client acts on that: a pipeline whose start was not answered is stopped
+and released, a pool or WinRS shell whose creation was not answered is
+deleted, a `Connect` that failed hands the pool back, and `Close` with a
+ctx that already ended still deletes the pool (within 15 seconds).
+Requests that change something are never sent twice; only a Receive on
+a kept-alive connection the server had already closed is sent again.
+
+### Server limits
+
+Measured against Windows Server 2022 and 2016 with the limits an
+administrator may lower:
+
+- `MaxEnvelopeSizekb` down to 150 (the smallest PowerShell supports):
+  large parameters and input still go through; after the first refused
+  request the client sends one fragment per request.
+- `MaxConcurrentOperationsPerUser`: a request refused for it was not
+  carried out and goes again once other operations end (only English
+  server messages are recognised; the server gives the refusal no error
+  number).
+- `MaxShellsPerUser`: `Open` fails with the server's reason ("the maximum
+  number of concurrent shells for this user has been exceeded").
+- `MaxMemoryPerShellMB`: the pipeline fails with the server's
+  `OutOfMemoryException`; the pool and new pools keep working.
+- A WinRM restart ends the pools it held: their next call fails at once,
+  and new pools open once the service is back.
 
 ### Errors
 
@@ -511,6 +568,8 @@ Live tests run against a real host when these are set (all but the
 | `GOPSRP_CREDSSP_SHARE` | CredSSP tests: a UNC path on another machine (needs CredSSP allowed on the server); with the Kerberos variables also CredSSP with Kerberos inside |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate test (certificate mapped to that local account) |
 | `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |
+| `GOPSRP_STRESS` | Stress tests with the live variables: pools and pipelines at once, cancel storms, a streamed large answer (memory), a network that resets and black-holes connections (no command runs twice), a slow link, disconnect loops, WinRS, and SSH with the `GOPSRP_SSH_*` variables. `GOPSRP_STRESS_SCALE` multiplies their sizes; `GOPSRP_STRESS_SLOW` adds a 2.5-minute idle-connection test |
+| `GOPSRP_STRESS_SERVER` | Tests that lower the host's WinRM limits (`MaxEnvelopeSizekb`, shell, operation and memory quotas) and restart WinRM, then put every value back: use a test machine |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 

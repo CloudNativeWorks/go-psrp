@@ -55,7 +55,9 @@ type Config struct {
 	Encryption  Encryption
 	// DialTimeout bounds TCP connect plus TLS handshake (default 30 s).
 	DialTimeout time.Duration
-	// MaxConns caps the connections kept open (default 4).
+	// MaxConns caps the connections in use at once (default 32). Long
+	// polls (LongPoll) may hold all but two of them, so other requests
+	// never wait behind a server's operation timeout.
 	MaxConns int
 	// IdleTimeout drops a connection idle this long instead of reusing it
 	// (default 60 s; HTTP.sys closes idle connections after 120 s).
@@ -77,6 +79,7 @@ type Config struct {
 type Transport struct {
 	cfg   Config
 	slots chan struct{}
+	polls chan struct{} // the share of slots long polls may hold
 
 	mu     sync.Mutex
 	idle   []*lane
@@ -125,7 +128,7 @@ func New(cfg Config) (*Transport, error) {
 		cfg.DialTimeout = 30 * time.Second
 	}
 	if cfg.MaxConns <= 0 {
-		cfg.MaxConns = 4
+		cfg.MaxConns = 32
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 60 * time.Second
@@ -142,7 +145,31 @@ func New(cfg Config) (*Transport, error) {
 	if cfg.Auth == nil && !cfg.Certificate && !cfg.secure() && cfg.Encryption != EncryptNever {
 		return nil, errors.New("transport: Basic authentication over plain HTTP needs EncryptNever (and AllowUnencrypted on the server)")
 	}
-	return &Transport{cfg: cfg, slots: make(chan struct{}, cfg.MaxConns)}, nil
+	return &Transport{cfg: cfg, slots: make(chan struct{}, cfg.MaxConns), polls: make(chan struct{}, max(1, cfg.MaxConns-2))}, nil
+}
+
+type longPollKey struct{}
+
+// LongPoll marks a request the server may hold until its operation
+// timeout (a Receive): such requests share all slots but two, kept for the
+// requests that answer at once (start, send, signal), which would
+// otherwise wait behind long polls for up to the operation timeout.
+func LongPoll(ctx context.Context) context.Context {
+	return context.WithValue(ctx, longPollKey{}, true)
+}
+
+// notSentError is a failure before the request left: nothing reached the
+// server.
+type notSentError struct{ err error }
+
+func (e notSentError) Error() string { return e.err.Error() }
+func (e notSentError) Unwrap() error { return e.err }
+
+// NotSent reports whether a request failed before anything of it was
+// sent, so the server cannot have carried it out.
+func NotSent(err error) bool {
+	var ns notSentError
+	return errors.As(err, &ns)
 }
 
 const certificateProfile = "http://schemas.dmtf.org/wbem/wsman/1/wsman/secprofile/https/mutual"
@@ -199,17 +226,25 @@ func (m *meteredConn) Read(p []byte) (int, error) {
 // retryable says whether the message may be sent again on a fresh
 // connection when a reused one turns out to be dead before any answer.
 func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte, error) {
+	if poll, _ := ctx.Value(longPollKey{}).(bool); poll {
+		select {
+		case t.polls <- struct{}{}:
+		case <-ctx.Done():
+			return nil, notSentError{ctx.Err()}
+		}
+		defer func() { <-t.polls }()
+	}
 	select {
 	case t.slots <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, notSentError{ctx.Err()}
 	}
 	defer func() { <-t.slots }()
 
 	for attempt := 0; ; attempt++ {
 		l, err := t.take(ctx)
 		if err != nil {
-			return nil, err
+			return nil, notSentError{err}
 		}
 		reused := l.used
 		resp, err := t.send(ctx, l, msg)
@@ -328,7 +363,9 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 		conn, err = t.rawDial(dctx, addr)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("wsman: connect %s: %w", t.cfg.Endpoint.Host, err)
+		// The caller's ctx ended while connecting: say that, not the
+		// dialer's "i/o timeout".
+		return nil, fmt.Errorf("wsman: connect %s: %w", t.cfg.Endpoint.Host, endedBy(ctx, err))
 	}
 	var cbt []byte
 	if t.cfg.secure() {
@@ -567,14 +604,20 @@ func readResponse(br *bufio.Reader, req *http.Request) (*http.Response, error) {
 }
 
 func wrapCtx(ctx context.Context, err error) error {
+	return fmt.Errorf("wsman: %w", endedBy(ctx, err))
+}
+
+// endedBy returns ctx's cause when ctx ended, or is about to: a timeout
+// set from ctx's deadline (connection deadlines, the dialer's) can fire a
+// moment before ctx's own timer does. Otherwise it returns err.
+func endedBy(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
-		return fmt.Errorf("wsman: %w", context.Cause(ctx))
+		return context.Cause(ctx)
 	}
-	// The connection deadline is the context's: its I/O timeout can fire
-	// a moment before the context's own timer does.
 	var ne net.Error
 	if dl, ok := ctx.Deadline(); ok && errors.As(err, &ne) && ne.Timeout() && !time.Now().Before(dl.Add(-50*time.Millisecond)) {
-		return fmt.Errorf("wsman: %w", context.DeadlineExceeded)
+		<-ctx.Done() // a few milliseconds at most; its cause tells why
+		return context.Cause(ctx)
 	}
-	return fmt.Errorf("wsman: %w", err)
+	return err
 }

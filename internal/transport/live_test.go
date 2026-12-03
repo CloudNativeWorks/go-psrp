@@ -59,6 +59,13 @@ func TestLiveIdentifyNTLM(t *testing.T) {
 func TestLiveWrongPassword(t *testing.T) {
 	host, user, _ := liveConfig(t)
 	u, _ := url.Parse("http://" + host + ":5985/wsman")
+	// A user that does not exist: a wrong password for the real one would
+	// count towards its lockout in the domain.
+	if d, _, ok := strings.Cut(user, `\`); ok {
+		user = d + `\gopsrp-no-such-user`
+	} else {
+		user = "gopsrp-no-such-user"
+	}
 	tr, _ := New(Config{Endpoint: u, Auth: &NTLM{User: user, Password: "definitely-wrong"}})
 	_, err := tr.Do(context.Background(), []byte(identify), true)
 	if !errors.Is(err, ErrUnauthorized) {

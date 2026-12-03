@@ -274,6 +274,33 @@ func (c *Client) invoke(ctx context.Context, action string, options []Option, sh
 }
 
 func (c *Client) invokeFor(ctx context.Context, resourceURI, action string, options []Option, shellID, body string, retryable bool) (*response, error) {
+	// A request the server refuses because the user has too many
+	// operations open (MaxConcurrentOperationsPerUser) was not carried
+	// out: it waits for others to finish and goes again.
+	wait := 100 * time.Millisecond
+	for {
+		r, err := c.invokeOnce(ctx, resourceURI, action, options, shellID, body, retryable)
+		var f *Fault
+		if !errors.As(err, &f) || !f.OperationQuota() {
+			return r, err
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, err
+		}
+		wait = min(wait*2, 2*time.Second)
+	}
+}
+
+// OperationQuota reports the fault of a request refused because the user
+// has as many operations open as MaxConcurrentOperationsPerUser allows.
+// The server gives it no error number, only this text (English servers).
+func (f *Fault) OperationQuota() bool {
+	return strings.Contains(f.Reason, "maximum number of concurrent operations")
+}
+
+func (c *Client) invokeOnce(ctx context.Context, resourceURI, action string, options []Option, shellID, body string, retryable bool) (*response, error) {
 	id := newUUID()
 	raw, err := c.Doer.Do(ctx, c.envelopeFor(resourceURI, action, id, options, shellID, body), retryable)
 	status := 200
@@ -377,7 +404,7 @@ func (c *Client) ReceiveStreams(ctx context.Context, shellID, commandID, streams
 	if commandID != "" {
 		stream = `<rsp:DesiredStream CommandId="` + esc(commandID) + `">` + esc(streams) + `</rsp:DesiredStream>`
 	}
-	r, err := c.invoke(ctx, ActionReceive, []Option{{Name: "WSMAN_CMDSHELL_OPTION_KEEPALIVE", Value: "True"}}, shellID, `<rsp:Receive>`+stream+`</rsp:Receive>`, true)
+	r, err := c.invoke(transport.LongPoll(ctx), ActionReceive, []Option{{Name: "WSMAN_CMDSHELL_OPTION_KEEPALIVE", Value: "True"}}, shellID, `<rsp:Receive>`+stream+`</rsp:Receive>`, true)
 	if err != nil {
 		var f *Fault
 		if errors.As(err, &f) && f.TimedOut() {
@@ -404,6 +431,8 @@ func (c *Client) ReceiveStreams(ctx context.Context, shellID, commandID, streams
 
 // CmdShell describes a WinRS (cmd.exe) shell.
 type CmdShell struct {
+	// ID is the shell id the client chooses ("" lets the server choose).
+	ID               string
 	WorkingDirectory string
 	Environment      map[string]string
 	Codepage         int
@@ -418,7 +447,11 @@ const SignalCtrlC = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/sig
 // the cmd shell's) and returns its id.
 func (c *Client) CreateCmdShell(ctx context.Context, s CmdShell) (string, error) {
 	var body strings.Builder
-	body.WriteString(`<rsp:Shell>`)
+	body.WriteString(`<rsp:Shell`)
+	if s.ID != "" {
+		body.WriteString(` ShellId="` + esc(s.ID) + `"`)
+	}
+	body.WriteString(`>`)
 	if len(s.Environment) > 0 {
 		body.WriteString(`<rsp:Environment>`)
 		for _, k := range slices.Sorted(maps.Keys(s.Environment)) {
@@ -449,9 +482,13 @@ func (c *Client) CreateCmdShell(ctx context.Context, s CmdShell) (string, error)
 
 // CommandLine starts a process in a WinRS shell. The server joins the
 // command and arguments with spaces; cmd.exe parses the line.
-func (c *Client) CommandLine(ctx context.Context, shellID, command string, args []string) (string, error) {
+func (c *Client) CommandLine(ctx context.Context, shellID, commandID, command string, args []string) (string, error) {
 	var body strings.Builder
-	body.WriteString(`<rsp:CommandLine><rsp:Command>` + esc(command) + `</rsp:Command>`)
+	body.WriteString(`<rsp:CommandLine`)
+	if commandID != "" {
+		body.WriteString(` CommandId="` + esc(commandID) + `"`)
+	}
+	body.WriteString(`><rsp:Command>` + esc(command) + `</rsp:Command>`)
 	for _, a := range args {
 		body.WriteString(`<rsp:Arguments>` + esc(a) + `</rsp:Arguments>`)
 	}

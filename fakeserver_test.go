@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/CloudNativeWorks/go-psrp/clixml"
@@ -41,7 +42,12 @@ type fakeServer struct {
 	cipher  *sessionCipher
 	key     []byte
 	// neverOpen leaves the pool short of the Opened state.
-	neverOpen    bool
+	neverOpen   bool
+	noKeyAnswer bool // the session key exchange is never answered
+	// maxRequest refuses larger requests with HTTP 413, as WinRM does
+	// past MaxEnvelopeSizekb; refused counts them.
+	maxRequest   int
+	refused      int
 	maxRunspaces int32
 	resets       int
 	// poolReceives counts Receives of the pool's own stream.
@@ -49,7 +55,11 @@ type fakeServer struct {
 	poolHostAnswers []*clixml.Object
 	requests        []string // actions in order
 	signals         []string
-	deleted         bool
+	signalIDs       []string // the command each signal was for
+	// loseAnswer names an action the server carries out but never
+	// answers: the reply is held until the client gives up.
+	loseAnswer atomic.Value
+	deleted    bool
 	// perReceive caps the stream elements of one Receive answer.
 	perReceive   int
 	disconnected bool
@@ -137,9 +147,19 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
+	action := req.Header.Action[strings.LastIndexByte(req.Header.Action, '/')+1:]
+	if lose, _ := f.loseAnswer.Load().(string); lose == action {
+		// Registered before the unlock below, so it runs after it.
+		defer func() { <-r.Context().Done() }()
+		w = httptest.NewRecorder()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	action := req.Header.Action[strings.LastIndexByte(req.Header.Action, '/')+1:]
+	if f.maxRequest > 0 && len(body) > f.maxRequest {
+		f.refused++
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
 	f.requests = append(f.requests, action)
 	reply := func(inner string) {
 		w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
@@ -234,7 +254,9 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				m, _ := psrpmsg.Unmarshal(raw)
 				switch m.Type {
 				case psrpmsg.PublicKey:
-					f.answerPublicKey(m.Data)
+					if !f.noKeyAnswer {
+						f.answerPublicKey(m.Data)
+					}
 				case psrpmsg.SetMaxRunspaces, psrpmsg.SetMinRunspaces, psrpmsg.GetAvailableRunspaces, psrpmsg.ResetRunspaceState:
 					f.poolCall(m)
 				case psrpmsg.RunspacePoolHostResp:
@@ -245,6 +267,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(`<rsp:SendResponse/>`)
 	case "Signal":
 		f.signals = append(f.signals, req.Body.Signal.Code)
+		f.signalIDs = append(f.signalIDs, req.Body.Signal.ID)
 		if c := f.cmds[req.Body.Signal.ID]; c != nil && strings.HasSuffix(req.Body.Signal.Code, "ctrl_c") {
 			c.hang = false
 			f.finish(c, `<Obj RefId="0"><MS><I32 N="PipelineState">3</I32></MS></Obj>`)
@@ -424,6 +447,11 @@ func (f *fakeServer) run(c *fakeCmd) {
 	case "Ask-Pool":
 		// A host call on the pool's stream (ReadLine), not the pipeline's.
 		f.queuePool(psrpmsg.RunspacePoolHostCall, `<Obj RefId="0"><MS><I64 N="ci">21</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadLine</ToString><I32>11</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST /></Obj></MS></Obj>`)
+		f.finish(c, ok)
+	case "Ask-PoolSecure":
+		// ReadLineAsSecureString on the pool's stream: the answer needs
+		// the session key, exchanged over that same stream.
+		f.queuePool(psrpmsg.RunspacePoolHostCall, `<Obj RefId="0"><MS><I64 N="ci">22</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadLineAsSecureString</ToString><I32>12</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST /></Obj></MS></Obj>`)
 		f.finish(c, ok)
 	case "Raise-Event":
 		f.queuePool(psrpmsg.UserEvent, `<Obj RefId="0"><MS><I32 N="PSEventArgs.EventIdentifier">1</I32><S N="PSEventArgs.SourceIdentifier">Fake.Source</S><DT N="PSEventArgs.TimeGenerated">2026-12-03T10:00:00Z</DT><Nil N="PSEventArgs.Sender" /><Nil N="PSEventArgs.SourceArgs" /><S N="PSEventArgs.MessageData">`+c.args[0].(string)+`</S><S N="PSEventArgs.ComputerName">fake</S></MS></Obj>`)

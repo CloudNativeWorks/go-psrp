@@ -98,7 +98,33 @@ const fragmentHeader = 21
 // (header included) and numbers them with increasing object ids.
 type Fragmenter struct {
 	MaxSize int
-	nextID  uint64
+	// PackSize is the most bytes Pack puts in one blob (0: MaxSize). A
+	// blob holds whole fragments, so it can be split back into them.
+	PackSize int
+	nextID   uint64
+}
+
+// PackLimit is the size Pack fills blobs up to.
+func (f *Fragmenter) PackLimit() int {
+	return max(f.PackSize, f.MaxSize)
+}
+
+// SplitFragments cuts a blob of whole fragments back into them; nil when
+// the blob is not made of whole fragments.
+func SplitFragments(blob []byte) [][]byte {
+	var out [][]byte
+	for len(blob) > 0 {
+		if len(blob) < fragmentHeader {
+			return nil
+		}
+		n := fragmentHeader + int(binary.BigEndian.Uint32(blob[17:21]))
+		if n < fragmentHeader || n > len(blob) {
+			return nil
+		}
+		out = append(out, blob[:n:n])
+		blob = blob[n:]
+	}
+	return out
 }
 
 // Fragment returns the fragments of one message.
@@ -136,9 +162,10 @@ func (f *Fragmenter) Fragment(msg []byte) [][]byte {
 func (f *Fragmenter) Pack(msgs ...[]byte) [][]byte {
 	var out [][]byte
 	var cur []byte
+	limit := f.PackLimit()
 	for _, m := range msgs {
 		for _, frag := range f.Fragment(m) {
-			if len(cur)+len(frag) > f.MaxSize && len(cur) > 0 {
+			if len(cur)+len(frag) > limit && len(cur) > 0 {
 				out = append(out, cur)
 				cur = nil
 			}

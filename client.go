@@ -139,7 +139,11 @@ type Config struct {
 	// IdleTimeout, when set, asks the server to close the runspace pool
 	// after this much inactivity.
 	IdleTimeout time.Duration
-	// MaxConnections caps the TCP connections to the host (default 4).
+	// MaxConnections caps the TCP connections to the host (default 32).
+	// Each pipeline being read holds one while its Receive waits (up to
+	// OperationTimeout); two are always left for starting, sending to and
+	// stopping pipelines. Reading more pipelines at once than
+	// MaxConnections-2 makes the rest take turns.
 	MaxConnections int
 	// DialTimeout bounds TCP connect plus TLS handshake (default 30 s).
 	DialTimeout time.Duration

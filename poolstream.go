@@ -29,10 +29,16 @@ type poolState struct {
 	pumping  bool
 	err      error // the reader's last error, for the waiters of that round
 	avail    map[int64]any
+	calls    map[int64]bool // pool calls still waiting for their answer
 	events   []*UserEvent
 	dropped  int
 	callID   atomic.Int64
 	pumpStop context.CancelFunc
+	// life ends when the pool is closed: pool-level host calls run on it,
+	// apart from the stream reader (an answer may need the key exchange,
+	// which reads that same stream).
+	life     context.Context
+	lifeStop context.CancelFunc
 }
 
 // waitPool reads the pool stream until cond holds; cond runs with p.mu
@@ -103,11 +109,9 @@ func (p *RunspacePool) pump(ctx context.Context) {
 		msgs, _, err := p.receive(ctx, "", &p.poolDefrag)
 		for _, m := range msgs {
 			if m.Type == psrpmsg.RunspacePoolHostCall {
-				// A host call at the pool level: answered here, as the
-				// server waits for it.
-				if herr := p.hostCall(ctx, m, ""); herr != nil && err == nil {
-					err = herr
-				}
+				// A host call at the pool level: the server waits for the
+				// answer, given apart from this reader.
+				p.poolHostCall(m)
 				continue
 			}
 			if _, merr := p.poolMessage(m); merr != nil && err == nil {
@@ -132,6 +136,22 @@ func (p *RunspacePool) pump(ctx context.Context) {
 	}
 }
 
+// poolHostCall answers a pool-level host call on its own goroutine, bound
+// to the pool's life.
+func (p *RunspacePool) poolHostCall(m *psrpmsg.Message) {
+	p.mu.Lock()
+	if p.ps.life == nil {
+		p.ps.life, p.ps.lifeStop = context.WithCancel(context.Background())
+	}
+	life := p.ps.life
+	p.mu.Unlock()
+	go func() {
+		if err := p.hostCall(life, m, ""); err != nil {
+			p.log.Debug("pool host call", "err", err)
+		}
+	}()
+}
+
 // stopPump ends a running pool stream reader (Close, Disconnect).
 func (p *RunspacePool) stopPump() {
 	p.mu.Lock()
@@ -148,6 +168,19 @@ func (p *RunspacePool) poolCall(ctx context.Context, typ uint32, ciName string, 
 		return nil, ErrDisconnected
 	}
 	ci := p.ps.callID.Add(1)
+	p.mu.Lock()
+	if p.ps.calls == nil {
+		p.ps.calls = map[int64]bool{}
+	}
+	p.ps.calls[ci] = true
+	p.mu.Unlock()
+	defer func() {
+		// An answer that comes after the caller gave up is not kept.
+		p.mu.Lock()
+		delete(p.ps.calls, ci)
+		delete(p.ps.avail, ci)
+		p.mu.Unlock()
+	}()
 	o := &clixml.Object{Extended: append(props, clixml.Property{Name: ciName, Value: ci})}
 	data, err := p.marshal(o)
 	if err != nil {
@@ -182,6 +215,10 @@ func (p *RunspacePool) availability(o *clixml.Object) {
 	}
 	v, _ := o.Property("SetMinMaxRunspacesResponse")
 	p.mu.Lock()
+	if !p.ps.calls[ci] {
+		p.mu.Unlock()
+		return // nobody waits for it any more
+	}
 	if p.ps.avail == nil {
 		p.ps.avail = map[int64]any{}
 	}

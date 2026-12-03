@@ -34,6 +34,8 @@ type Shell struct {
 
 	mu     sync.Mutex
 	closed bool
+	// starts takes program starts one at a time (see Exec).
+	starts sync.Mutex
 }
 
 // ShellOptions configures a WinRS shell.
@@ -82,9 +84,11 @@ func OpenShell(ctx context.Context, cfg Config, opts ShellOptions) (*Shell, erro
 	if cp == 0 {
 		cp = 65001
 	}
-	rctx, cancel := context.WithTimeout(ctx, cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, cfg.RequestTimeout)
 	defer cancel()
+	ownID := upper(newGUID())
 	s.id, err = s.ws.CreateCmdShell(rctx, wsman.CmdShell{
+		ID:               ownID,
 		WorkingDirectory: opts.WorkingDirectory,
 		Environment:      opts.Environment,
 		Codepage:         cp,
@@ -92,6 +96,14 @@ func OpenShell(ctx context.Context, cfg Config, opts ShellOptions) (*Shell, erro
 		IdleTimeout:      opts.IdleTimeout,
 	})
 	if err != nil {
+		var f *wsman.Fault
+		if !errors.As(err, &f) && !transport.NotSent(err) {
+			// The answer may be what was lost: the shell would count
+			// against the user's shell quota until its idle timeout.
+			dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = s.ws.Delete(dctx, ownID)
+			dcancel()
+		}
 		_ = tr.Close()
 		return nil, fmt.Errorf("psrp: open shell: %w", err)
 	}
@@ -135,10 +147,23 @@ func (s *Shell) Exec(ctx context.Context, in io.Reader, stdout, stderr io.Writer
 	if closed {
 		return 0, errors.New("psrp: the shell is closed")
 	}
-	rctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
-	cmdID, err := s.ws.CommandLine(rctx, s.id, command, args)
+	// The command id is ours: when the answer to the start is lost the
+	// program can still be stopped (it would run on unseen otherwise).
+	ownID := upper(newGUID())
+	rctx, cancel := requestContext(ctx, s.cfg.RequestTimeout)
+	s.starts.Lock()
+	cmdID, err := s.ws.CommandLine(rctx, s.id, ownID, command, args)
+	s.starts.Unlock()
 	cancel()
 	if err != nil {
+		var f *wsman.Fault
+		if !errors.As(err, &f) && !transport.NotSent(err) {
+			dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			if s.ws.Signal(dctx, s.id, ownID, wsman.SignalCtrlC) == nil {
+				_ = s.ws.Signal(dctx, s.id, ownID, wsman.SignalTerminate)
+			}
+			dcancel()
+		}
 		return 0, fmt.Errorf("psrp: start %s: %w", command, err)
 	}
 	finished := false
@@ -151,20 +176,28 @@ func (s *Shell) Exec(ctx context.Context, in io.Reader, stdout, stderr io.Writer
 		_ = s.ws.Signal(dctx, s.id, cmdID, wsman.SignalTerminate)
 	}()
 
+	// stdin that cannot be delivered ends the run: the program would wait
+	// for the rest of it, and Exec with it, for ever.
+	lctx, stopLoop := context.WithCancelCause(ctx)
+	defer stopLoop(nil)
 	ictx, stopInput := context.WithCancel(ctx)
 	defer stopInput()
 	go func() {
-		if err := s.sendInput(ictx, cmdID, in); err != nil && ictx.Err() == nil {
-			s.log.Debug("stdin ended early", "err", err)
+		if err := s.sendInput(ictx, cmdID, in); err != nil && ictx.Err() == nil && !stdinClosed(err) {
+			stopLoop(&stdinError{err})
 		}
 	}()
 
 	for {
-		rctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+		rctx, cancel := requestContext(lctx, s.cfg.RequestTimeout)
 		r, err := s.ws.ReceiveStreams(rctx, s.id, cmdID, "stdout stderr")
 		cancel()
 		if err != nil {
-			if ctx.Err() != nil {
+			var se *stdinError
+			switch {
+			case errors.As(context.Cause(lctx), &se):
+				err = se
+			case ctx.Err() != nil:
 				err = context.Cause(ctx)
 			}
 			return 0, fmt.Errorf("psrp: %s: %w", command, err)
@@ -191,11 +224,25 @@ func (s *Shell) Exec(ctx context.Context, in io.Reader, stdout, stderr io.Writer
 	}
 }
 
+// stdinError is stdin that could not be delivered.
+type stdinError struct{ err error }
+
+func (e *stdinError) Error() string { return "stdin: " + e.err.Error() }
+func (e *stdinError) Unwrap() error { return e.err }
+
+// stdinClosed reports a program that stopped reading its input (it ended
+// or closed stdin): the rest of the input is not wanted, which is not a
+// failure. Measured: WinRS answers "The pipe is being closed" (232).
+func stdinClosed(err error) bool {
+	var f *wsman.Fault
+	return errors.As(err, &f) && (f.WSManCode == 232 || f.WSManCode == 109)
+}
+
 // sendInput writes in to the command's stdin and closes it; with no
 // input, stdin is closed at once so that programs reading it do not wait.
 func (s *Shell) sendInput(ctx context.Context, cmdID string, in io.Reader) error {
 	send := func(b []byte, end bool) error {
-		rctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+		rctx, cancel := requestContext(ctx, s.cfg.RequestTimeout)
 		defer cancel()
 		return s.ws.SendInput(rctx, s.id, cmdID, b, end)
 	}
@@ -231,7 +278,12 @@ func (s *Shell) Close(ctx context.Context) error {
 	s.closed = true
 	s.mu.Unlock()
 	defer func() { _ = s.tr.Close() }()
-	rctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+	if ctx.Err() != nil {
+		var dcancel context.CancelFunc
+		ctx, dcancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer dcancel()
+	}
+	rctx, cancel := requestContext(ctx, s.cfg.RequestTimeout)
 	defer cancel()
 	return s.ws.Delete(rctx, s.id)
 }

@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -355,5 +357,84 @@ func TestNothingSentAfterClose(t *testing.T) {
 	}
 	if n := reqs.Load(); n != 1 {
 		t.Fatalf("%d requests", n)
+	}
+}
+
+// Long polls never take the last two connections: a request that answers
+// at once does not wait behind them (measured before: a short pipeline
+// took 37 s beside six long-running ones).
+func TestLongPollsLeaveRoomForOtherRequests(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "poll") {
+			<-release
+		}
+		_, _ = w.Write([]byte("<ok/>"))
+	}))
+	defer srv.Close()
+	defer close(release)
+	u, _ := url.Parse(srv.URL + "/wsman")
+	tr, err := New(Config{Endpoint: u, BasicUser: "u", BasicPassword: "p", Encryption: EncryptNever, MaxConns: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for range 5 { // more polls than may run: the rest wait their turn
+		go func() { _, _ = tr.Do(LongPoll(ctx), []byte("<poll/>"), true) }()
+	}
+	time.Sleep(300 * time.Millisecond)
+	for i := range 3 {
+		start := time.Now()
+		if _, err := tr.Do(ctx, []byte("<send/>"), false); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > time.Second {
+			t.Fatalf("request %d waited %v behind long polls", i, took)
+		}
+	}
+}
+
+// A request that never left (its ctx ended while it waited for a
+// connection) says so.
+func TestNotSentWhileWaiting(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		_, _ = w.Write([]byte("<ok/>"))
+	}))
+	defer srv.Close()
+	defer close(release)
+	u, _ := url.Parse(srv.URL + "/wsman")
+	tr, _ := New(Config{Endpoint: u, BasicUser: "u", BasicPassword: "p", Encryption: EncryptNever, MaxConns: 1})
+	defer tr.Close()
+	go func() { _, _ = tr.Do(context.Background(), []byte("<a/>"), false) }()
+	time.Sleep(200 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := tr.Do(ctx, []byte("<b/>"), false)
+	if err == nil || !NotSent(err) {
+		t.Fatalf("%v (not sent: %v)", err, NotSent(err))
+	}
+}
+
+// A ctx that ends while the connection is being made is reported as
+// such, not as the dialer's i/o timeout.
+func TestDialEndedByContext(t *testing.T) {
+	u, _ := url.Parse("http://192.0.2.1:5985/wsman") // TEST-NET-1: never answers
+	tr, _ := New(Config{Endpoint: u, BasicUser: "u", BasicPassword: "p", Encryption: EncryptNever,
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// The dialer gives up a moment before ctx's own timer fires.
+			dl, _ := ctx.Deadline()
+			time.Sleep(time.Until(dl) - 5*time.Millisecond)
+			return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
+		}})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := tr.Do(ctx, []byte("<x/>"), false)
+	if !errors.Is(err, context.DeadlineExceeded) || !NotSent(err) {
+		t.Fatalf("%v", err)
 	}
 }

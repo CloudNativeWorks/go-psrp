@@ -25,6 +25,9 @@ Changed (behaviour existing code may notice):
   named in `Username` (or `Username` is empty).
 - Breaking out of `Events` stops the pipeline and then also ends its
   command on the server.
+- `Config.MaxConnections` defaults to 32 (was 4), and reads (Receive
+  long polls) may hold all but two connections, kept for the requests
+  that answer at once.
 
 Added:
 
@@ -63,9 +66,12 @@ Added:
 - PowerShell 7 over SSH (`Config.SSH`) and a local PowerShell process
   (`Config.Process`): PowerShell's out-of-process transport. Checked
   against PowerShell 7.4 in server mode and through sshd with password
-  and key authentication.
+  and key authentication. SSH keepalives (`SSHOptions.KeepAlive`, default
+  15 s) close a connection that went silent.
 - `OpenShell`: WinRS (cmd.exe) programs with stdin, raw stdout and
-  stderr and the exit code (`Run`, `Exec`); `psrp -winrs`.
+  stderr and the exit code (`Run`, `Exec`); `psrp -winrs`. Programs in
+  one shell may run at once; their starts take turns (Windows Server
+  2016 otherwise left one in a few hundred waiting for stdin for ever).
 - `CopyFile` and `FetchFile`: file transfer in 1 MiB pieces checked with
   SHA-256; a copy only replaces the target once it arrived whole.
 
@@ -91,6 +97,36 @@ Fixed (found by a review of the whole library):
 - Shared objects are encoded once and referred to (they grew
   exponentially); a `Decimal` must be a number; U+FFFE/U+FFFF are
   escaped; a progress record (`<PR>`) and a URI with a bare `%` decode.
+
+Fixed (found by stress tests against Windows Server 2022 and 2016):
+
+- A pipeline cancelled while its start request was on the way kept a
+  runspace busy on the server for good (a burst of 60 cancelled
+  pipelines left 4 of 6 runspaces busy); it is now stopped and released.
+  A pool whose creation answer was lost is deleted the same way.
+- A short command next to four or more running ones waited up to the
+  operation timeout for every request (measured: 37 s instead of 0.4 s).
+- A `Connect` that failed after the server attached the pool hands it
+  back (Disconnect); other clients could not connect to it before.
+- `Close` with a ctx that already ended still deletes the pool on the
+  server (within 15 seconds) instead of leaving it to the idle timeout.
+- A key exchange waiting behind another one gives up when its own ctx
+  ends.
+- Answers to pool calls (`SetMaxRunspaces`, `AvailableRunspaces`) that
+  arrive after the caller gave up are no longer kept.
+- A server whose `MaxEnvelopeSizekb` was lowered to 150 (PowerShell 2.0's
+  size) refused every large command or input with a bare "HTTP 413";
+  fragments now fit 150 KB envelopes and are sent one per request once
+  the server refuses a larger one.
+- A request refused because the user reached
+  `MaxConcurrentOperationsPerUser` was a failed pipeline; it now waits for
+  other operations to finish and goes again (it was not carried out).
+- A request that failed because ctx ended while the connection was being
+  made reports the ctx's error, not the dialer's "i/o timeout".
+- A request the server does not answer within `RequestTimeout` says so
+  ("no answer from the server within 50s (RequestTimeout)") instead of a
+  bare "context deadline exceeded"; it is still a
+  `context.DeadlineExceeded`.
 
 ## v0.2.0 — 2026-12-03
 

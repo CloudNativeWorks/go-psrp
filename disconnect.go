@@ -11,6 +11,7 @@ import (
 
 	"github.com/CloudNativeWorks/go-psrp/clixml"
 	"github.com/CloudNativeWorks/go-psrp/internal/psrpmsg"
+	"github.com/CloudNativeWorks/go-psrp/internal/transport"
 	"github.com/CloudNativeWorks/go-psrp/internal/wsman"
 )
 
@@ -48,7 +49,7 @@ func (p *RunspacePool) Disconnect(ctx context.Context, idleTimeout time.Duration
 	}
 	p.setDisconnected(true) // readers that fail from now on report ErrDisconnected
 	p.stopPump()
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	if err := p.ws.Disconnect(rctx, p.shellID, idleTimeout); err != nil {
 		p.setDisconnected(false)
@@ -63,7 +64,7 @@ func (p *RunspacePool) Reconnect(ctx context.Context) error {
 	if !p.isDisconnected() {
 		return nil
 	}
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	if err := p.ws.Reconnect(rctx, p.shellID); err != nil {
 		return fmt.Errorf("psrp: reconnect: %w", err)
@@ -107,7 +108,7 @@ func ListPools(ctx context.Context, cfg Config) ([]PoolInfo, error) {
 		return nil, err
 	}
 	defer func() { p.closeTransport() }()
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	shells, err := p.ws.Shells(rctx)
 	if err != nil {
@@ -180,6 +181,15 @@ func Connect(ctx context.Context, cfg Config, poolID string) (*RunspacePool, err
 	p.shellID = strings.ToUpper(poolID)
 	p.newClient = true
 	if err := p.connect(ctx); err != nil {
+		var f *wsman.Fault
+		if !errors.As(err, &f) && !transport.NotSent(err) {
+			// The server may have attached the pool to this client (the
+			// answer was lost, or what followed failed): hand it back, or
+			// nobody else can connect until the server gives up on us.
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = p.ws.Disconnect(dctx, p.shellID, 0)
+			cancel()
+		}
 		p.closeTransport()
 		return nil, err
 	}
@@ -198,7 +208,7 @@ func (p *RunspacePool) connect(ctx context.Context) error {
 	if len(blob) != 1 {
 		return errors.New("psrp: connect messages do not fit one fragment")
 	}
-	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	rctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	resp, err := p.ws.ConnectShell(rctx, p.shellID,
 		[]wsman.Option{{Name: "protocolversion", Value: "2.3", MustComply: true}},
 		base64.StdEncoding.EncodeToString(blob[0]))

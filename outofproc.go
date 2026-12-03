@@ -36,6 +36,12 @@ type SSHOptions struct {
 	Signers []ssh.Signer
 	// Subsystem is the subsystem to start (default "powershell").
 	Subsystem string
+	// KeepAlive is how often the server is asked whether it still
+	// answers (default 15 s; negative turns it off). A connection that
+	// leaves three in a row unanswered is closed, which ends every call on
+	// the pool: a link that went silent is noticed instead of holding
+	// calls until their ctx ends.
+	KeepAlive time.Duration
 }
 
 // newOutOfProcPool connects over SSH or starts a local PowerShell, and
@@ -172,10 +178,57 @@ func dialSSH(ctx context.Context, cfg Config) (*outofproc.Client, error) {
 	if !stopOpen() {
 		return nil, fmt.Errorf("psrp: ssh %s: %w", addr, context.Cause(dctx))
 	}
-	return outofproc.New(stdout, stdin, closerFunc(func() error {
+	c := outofproc.New(stdout, stdin, closerFunc(func() error {
+		// The connection first: closing the session writes to it, which
+		// would wait for ever on a link that went silent.
+		err := client.Close()
 		_ = sess.Close()
-		return client.Close()
-	})), nil
+		return err
+	}))
+	if every := o.KeepAlive; every >= 0 {
+		if every == 0 {
+			every = 15 * time.Second
+		}
+		go keepAlive(client, c, every, cfg.Logger)
+	}
+	return c, nil
+}
+
+// keepAlive asks the server every interval whether it still answers and
+// closes the client after three questions in a row go unanswered.
+func keepAlive(client *ssh.Client, c *outofproc.Client, every time.Duration, log *slog.Logger) {
+	done := c.Done()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	missed := 0
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+		}
+		answered := make(chan error, 1)
+		go func() {
+			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			answered <- err
+		}()
+		select {
+		case err := <-answered:
+			if err != nil {
+				return // the connection is gone; the stream ends with it
+			}
+			missed = 0
+		case <-time.After(every):
+			missed++
+			if missed >= 3 {
+				log.Debug("the ssh server stopped answering; closing", "after", time.Duration(missed)*every)
+				c.Fail(fmt.Errorf("the ssh server did not answer %d keepalives (%v apart)", missed, every))
+				return
+			}
+		case <-done:
+			return
+		}
+	}
 }
 
 // startProcess runs PowerShell locally in server mode ("pwsh -s").

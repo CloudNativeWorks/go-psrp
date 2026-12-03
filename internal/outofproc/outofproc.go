@@ -31,6 +31,14 @@ const FragmentSize = 32 << 10
 // maxLine bounds one packet line.
 const maxLine = 16 << 20
 
+// maxClosed bounds the closed commands remembered for dropping their late
+// data; one closed long ago that still sends recreates a small queue.
+const maxClosed = 4096
+
+// writeGrace is how long a write may go on after its ctx ended before the
+// stream is closed under it.
+const writeGrace = 5 * time.Second
+
 // Client runs PSRP over one out-of-process stream.
 type Client struct {
 	w      io.Writer
@@ -39,12 +47,15 @@ type Client struct {
 	// returns nothing, as a WinRM Receive does.
 	OperationTimeout time.Duration
 
-	wmu chan struct{} // one packet at a time on the stream
+	wmu        chan struct{} // one packet at a time on the stream
+	writeGrace time.Duration
 
 	mu     sync.Mutex
 	queues map[string]*queue
 	closed map[string]bool // commands closed: their late data is dropped
+	order  []string        // closed commands, oldest first (bounds closed)
 	err    error           // the stream ended
+	cause  error           // why the stream was ended on purpose (Fail)
 	done   chan struct{}
 }
 
@@ -53,13 +64,17 @@ type queue struct {
 	ready chan struct{} // closed and replaced when data arrives
 	acks  map[string]chan struct{}
 	turn  chan struct{} // one packet waiting for its acknowledgement
+	// inflight is the acknowledgement of a packet whose sender stopped
+	// waiting (ctx ended): the next packet waits for it first, so the
+	// late acknowledgement is never taken for the next one's.
+	inflight chan struct{}
 }
 
 // New starts reading the server's packets from r; w carries the
 // client's, closer ends the stream.
 func New(r io.Reader, w io.Writer, closer io.Closer) *Client {
 	c := &Client{w: w, closer: closer, queues: map[string]*queue{}, closed: map[string]bool{}, done: make(chan struct{}),
-		wmu: make(chan struct{}, 1), OperationTimeout: 20 * time.Second}
+		wmu: make(chan struct{}, 1), writeGrace: writeGrace, OperationTimeout: 20 * time.Second}
 	go c.read(r)
 	return c
 }
@@ -133,6 +148,9 @@ func (c *Client) read(r io.Reader) {
 		err = io.EOF
 	}
 	c.mu.Lock()
+	if c.cause != nil {
+		err = c.cause
+	}
 	c.err = fmt.Errorf("outofproc: the stream ended: %w", err)
 	for _, q := range c.queues {
 		close(q.ready)
@@ -148,7 +166,8 @@ func (c *Client) read(r io.Reader) {
 
 // write puts one line on the stream. A write the server does not take
 // (it stopped reading) holds the stream; later writers give up when
-// their ctx ends.
+// their ctx ends. A write cut by its ctx ends the stream: half a line
+// cannot be taken back.
 func (c *Client) write(ctx context.Context, line string) error {
 	select {
 	case c.wmu <- struct{}{}:
@@ -156,10 +175,43 @@ func (c *Client) write(ctx context.Context, line string) error {
 		return fmt.Errorf("outofproc: waiting to write: %w", ctx.Err())
 	}
 	defer func() { <-c.wmu }()
+	if c.closer != nil {
+		// A write still blocked 5 s after ctx ended will not finish.
+		written := make(chan struct{})
+		defer close(written)
+		stop := context.AfterFunc(ctx, func() {
+			select {
+			case <-written:
+			case <-time.After(c.writeGrace):
+				_ = c.closer.Close()
+			}
+		})
+		defer stop()
+	}
 	if _, err := io.WriteString(c.w, line+"\n"); err != nil {
+		c.mu.Lock()
+		cause := c.cause
+		c.mu.Unlock()
+		switch {
+		case cause != nil:
+			err = cause
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		}
 		return fmt.Errorf("outofproc: write: %w", err)
 	}
 	return nil
+}
+
+// Fail ends the stream for the reason given, which every call then
+// reports.
+func (c *Client) Fail(cause error) {
+	c.mu.Lock()
+	if c.cause == nil {
+		c.cause = cause
+	}
+	c.mu.Unlock()
+	_ = c.Close()
 }
 
 func truncate(b []byte) string {
@@ -193,6 +245,23 @@ func (c *Client) send(ctx context.Context, guid, ackKind, line string) error {
 		c.mu.Unlock()
 		return err
 	}
+	if late := q.inflight; late != nil {
+		c.mu.Unlock()
+		select {
+		case <-late:
+		case <-ctx.Done():
+			return fmt.Errorf("outofproc: waiting for an earlier acknowledgement: %w", ctx.Err())
+		}
+		c.mu.Lock()
+		if q.inflight == late {
+			q.inflight = nil
+		}
+		if c.err != nil {
+			err := c.err
+			c.mu.Unlock()
+			return err
+		}
+	}
 	ch := make(chan struct{})
 	q.acks[ackKind] = ch
 	c.mu.Unlock()
@@ -205,8 +274,10 @@ func (c *Client) send(ctx context.Context, guid, ackKind, line string) error {
 	select {
 	case <-ch:
 	case <-ctx.Done():
+		// The packet went out: its acknowledgement may still come, and
+		// must be waited for before the next packet of this GUID.
 		c.mu.Lock()
-		delete(q.acks, ackKind)
+		q.inflight = ch
 		c.mu.Unlock()
 		return fmt.Errorf("outofproc: waiting for %s: %w", ackKind, ctx.Err())
 	}
@@ -294,6 +365,10 @@ func (c *Client) Receive(ctx context.Context, _, commandID string) (*wsman.Recei
 	defer timer.Stop()
 	for {
 		c.mu.Lock()
+		if c.closed[guid] {
+			c.mu.Unlock()
+			return nil, errors.New("outofproc: the command was closed")
+		}
 		q := c.queue(guid)
 		if len(q.data) > 0 {
 			out := &wsman.Received{}
@@ -328,7 +403,14 @@ func (c *Client) Signal(ctx context.Context, _, commandID, code string) error {
 		err := c.send(ctx, guid, "CloseAck", fmt.Sprintf("<Close PSGuid='%s' />", guid))
 		c.mu.Lock()
 		delete(c.queues, guid)
-		c.closed[guid] = true
+		if !c.closed[guid] {
+			c.closed[guid] = true
+			c.order = append(c.order, guid)
+			if len(c.order) > maxClosed {
+				delete(c.closed, c.order[0])
+				c.order = c.order[1:]
+			}
+		}
 		c.mu.Unlock()
 		return err
 	}

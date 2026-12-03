@@ -111,6 +111,14 @@ func (p *RunspacePool) CopyFile(ctx context.Context, r io.Reader, path string) (
 		_ = pl.Stop(context.WithoutCancel(ctx))
 	}
 	out := <-done
+	if out.err == nil {
+		// The script ended normally: every piece and the hash arrived and
+		// the file is in place, even when the answer to the last send was
+		// lost (werr).
+		if n, ok := copiedSize(out.res); ok {
+			return n, nil
+		}
+	}
 	if werr != nil || out.err != nil {
 		p.cleanupCopy(context.WithoutCancel(ctx), path, suffix)
 		if out.err != nil && (werr == nil || !errors.Is(out.err, ErrStopped)) {
@@ -118,16 +126,21 @@ func (p *RunspacePool) CopyFile(ctx context.Context, r io.Reader, path string) (
 		}
 		return 0, fmt.Errorf("psrp: copy to %s: %w", path, werr)
 	}
-	if len(out.res.Output) == 0 {
-		return 0, fmt.Errorf("psrp: copy to %s: no result", path)
-	}
-	switch n := out.res.Output[len(out.res.Output)-1].(type) {
-	case int64:
-		return n, nil
-	case int32:
-		return int64(n), nil
-	}
 	return 0, fmt.Errorf("psrp: copy to %s: unexpected result %v", path, out.res.Output)
+}
+
+// copiedSize reads the byte count the copy script ends with.
+func copiedSize(res *Result) (int64, bool) {
+	if res == nil || len(res.Output) == 0 {
+		return 0, false
+	}
+	switch n := res.Output[len(res.Output)-1].(type) {
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	}
+	return 0, false
 }
 
 func copyPieces(ctx context.Context, pl *Pipeline, r io.Reader, sum hash.Hash) error {
@@ -150,7 +163,7 @@ func copyPieces(ctx context.Context, pl *Pipeline, r io.Reader, sum hash.Hash) e
 }
 
 func (p *RunspacePool) cleanupCopy(ctx context.Context, path, suffix string) {
-	ctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	ctx, cancel := requestContext(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	if _, err := p.PowerShell().AddScript(copyCleanupScript).AddParameter("Path", path).AddParameter("Suffix", suffix).Invoke(ctx); err != nil {
 		p.log.Debug("removing the temporary file of a failed copy", "path", path, "err", err)
