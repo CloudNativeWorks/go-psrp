@@ -227,8 +227,12 @@ PowerShell 7 SSH transport.
 
 ## Compatibility
 
-Tested against Windows Server 2022 with Windows PowerShell 5.1 (protocol
-2.3): NTLM and Kerberos over HTTP and HTTPS, and a JEA endpoint.
+Tested with Windows PowerShell 5.1 (protocol 2.3) on:
+
+- Windows Server 2022: NTLM and Kerberos over HTTP and HTTPS, a JEA
+  endpoint, host callbacks, large data, cancellation, parallel pipelines.
+- Windows Server 2016: NTLM over HTTP and HTTPS, host callbacks, large
+  data, cancellation, parallel pipelines.
 
 ## Testing
 
