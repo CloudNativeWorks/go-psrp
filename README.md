@@ -63,6 +63,9 @@ res, err := pool.PowerShell().
 
   Kerberos needs no `krb5.conf`: the configuration is built in memory and
   the KDCs come from DNS SRV records or `KerberosConfig.KDCs`.
+- File transfer: `CopyFile` and `FetchFile` stream a file of any size
+  in 1 MiB pieces, checked with SHA-256; a copy is written under a
+  temporary name and only then moved over the target.
 - Large messages are fragmented both ways; multi-megabyte `byte[]`
   parameters and outputs work (bounded by the server's
   `MaximumReceivedObjectSizeMB`, 10 MB by default).
@@ -247,6 +250,22 @@ res, err := pl.Wait(ctx)
 
 `InvokeStream(ctx, seq)` does the same from an `iter.Seq[any]`, sending
 the values in batches.
+
+### Copying files
+
+```go
+f, _ := os.Open("app.zip")
+n, err := pool.CopyFile(ctx, f, `C:\deploy\app.zip`)
+
+out, _ := os.Create("iis.log")
+n, err = pool.FetchFile(ctx, `C:\inetpub\logs\LogFiles\W3SVC1\u_ex261203.log`, out)
+```
+
+Both run a script on the server, so the endpoint must allow scripts
+(not a JEA endpoint). A broken source or connection leaves an existing
+target file as it was. Measured over a 180 ms round-trip link to
+Windows Server 2022: 5 MiB copied in 9 s and fetched in 26 s; each
+Receive carries 128 KiB of output, so the round trip sets the pace.
 
 ### Credentials as parameters
 

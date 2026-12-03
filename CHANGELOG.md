@@ -31,6 +31,8 @@ may change the API.
 - `Config.ApartmentState` (STA asks for threads of the pool's own),
   `ThreadOptions`, `ApplicationArguments`, `Locale`, `DataLocale`.
 - `clixml.PSCredential`.
+- `CopyFile` and `FetchFile`: file transfer in 1 MiB pieces checked with
+  SHA-256; a copy only replaces the target once it arrived whole.
 
 Fixed (found by a review of the whole library):
 
