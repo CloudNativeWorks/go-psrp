@@ -63,6 +63,8 @@ res, err := pool.PowerShell().
 
   Kerberos needs no `krb5.conf`: the configuration is built in memory and
   the KDCs come from DNS SRV records or `KerberosConfig.KDCs`.
+- WinRS: `OpenShell` runs programs under cmd.exe without PowerShell,
+  with their raw stdout and stderr, stdin and exit code.
 - File transfer: `CopyFile` and `FetchFile` stream a file of any size
   in 1 MiB pieces, checked with SHA-256; a copy is written under a
   temporary name and only then moved over the target.
@@ -284,6 +286,25 @@ Both run a script on the server, so the endpoint must allow scripts
 target file as it was. Measured over a 180 ms round-trip link to
 Windows Server 2022: 5 MiB copied in 9 s and fetched in 26 s; each
 Receive carries 128 KiB of output, so the round trip sets the pace.
+
+### Running programs without PowerShell (WinRS)
+
+```go
+sh, err := psrp.OpenShell(ctx, cfg, psrp.ShellOptions{WorkingDirectory: `C:\tools`})
+defer sh.Close(ctx)
+r, err := sh.Run(ctx, "certutil", "-store", "My")
+fmt.Println(r.ExitCode, string(r.Stdout))
+
+code, err := sh.Exec(ctx, os.Stdin, os.Stdout, os.Stderr, "findstr", "ERROR")
+```
+
+The command and arguments form one cmd.exe command line (quote
+arguments yourself). Output is UTF-8 (code page 65001) unless
+`ShellOptions.Codepage` says otherwise. The exit code is the one the
+server reports; measured on Windows Server 2022, a command line that is
+only `cmd /c exit 5` reports 0, while `cmd /c "echo x & exit 5"` reports 5.
+The `psrp` tool runs one with `-winrs program args...` and exits with
+its code.
 
 ### Credentials as parameters
 

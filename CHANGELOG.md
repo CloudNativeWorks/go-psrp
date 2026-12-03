@@ -38,6 +38,8 @@ may change the API.
   proxy authentication), `ProxyFromEnvironment`, `ProxyURL`.
 - `Config.ConnectRetries` retries a failed connect.
 - `psrp` tool: `-keytab`, `-ccache`, `-proxy`, `-locale`.
+- `OpenShell`: WinRS (cmd.exe) programs with stdin, raw stdout and
+  stderr and the exit code (`Run`, `Exec`); `psrp -winrs`.
 - `CopyFile` and `FetchFile`: file transfer in 1 MiB pieces checked with
   SHA-256; a copy only replaces the target once it arrived whole.
 

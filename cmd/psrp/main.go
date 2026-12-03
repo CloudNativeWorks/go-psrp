@@ -39,7 +39,7 @@ type options struct {
 	certFile, keyFile                                      string
 	keytab, ccache, proxy, locale                          string
 	port                                                   int
-	tls, insecure, list, asJSON, noHost                    bool
+	tls, insecure, list, asJSON, noHost, winrs             bool
 	timeout                                                time.Duration
 	secure                                                 stringList
 }
@@ -77,10 +77,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&o.list, "commands", false, "list the commands the endpoint offers (optional name pattern as argument)")
 	fs.BoolVar(&o.asJSON, "json", false, "print output objects as JSON lines")
 	fs.BoolVar(&o.noHost, "no-host", false, "do not answer prompts; commands that ask fail")
+	fs.BoolVar(&o.winrs, "winrs", false, "run the arguments as a cmd.exe command line (no PowerShell); piped stdin is its input, and psrp exits with its exit code")
 	fs.Var(&o.secure, "secure", "prompt for this parameter and send it as a SecureString (repeatable)")
 	fs.DurationVar(&o.timeout, "timeout", 0, "give up after this long (default: no limit)")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: psrp [flags] Command [-Param value]... | psrp [flags] -c script | psrp [flags] -commands [pattern]")
+		fmt.Fprintln(stderr, "usage: psrp [flags] Command [-Param value]... | psrp [flags] -c script | psrp [flags] -commands [pattern] | psrp [flags] -winrs program [args]...")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -99,16 +100,51 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		defer cancel()
 	}
 	if err := execute(ctx, o, rest, stdin, stdout, stderr); err != nil {
+		var ec exitCode
+		if errors.As(err, &ec) {
+			return int(ec)
+		}
 		fmt.Fprintln(stderr, "psrp:", err)
 		return 1
 	}
 	return 0
 }
 
+// exitCode carries a WinRS program's non-zero exit code out of execute.
+type exitCode int
+
+func (e exitCode) Error() string { return fmt.Sprintf("exit code %d", int(e)) }
+
+func runWinRS(ctx context.Context, cfg psrp.Config, rest []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	sh, err := psrp.OpenShell(ctx, cfg, psrp.ShellOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sh.Close(context.WithoutCancel(ctx)) }()
+	var in io.Reader
+	if f, ok := stdin.(*os.File); !ok || !term.IsTerminal(int(f.Fd())) {
+		in = stdin
+	}
+	code, err := sh.Exec(ctx, in, stdout, stderr, rest[0], rest[1:]...)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return exitCode(code)
+	}
+	return nil
+}
+
 func execute(ctx context.Context, o options, rest []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	cfg, err := config(o, stdin, stderr)
 	if err != nil {
 		return err
+	}
+	if o.winrs {
+		if len(rest) == 0 {
+			return errors.New("-winrs needs a program to run")
+		}
+		return runWinRS(ctx, cfg, rest, stdin, stdout, stderr)
 	}
 	if !o.noHost {
 		cfg.HostUI = &terminalHost{in: stdin, out: stderr}

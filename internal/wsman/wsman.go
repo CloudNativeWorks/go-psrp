@@ -10,6 +10,8 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -222,6 +224,7 @@ type response struct {
 			CommandState *struct {
 				CommandID string `xml:"CommandId,attr"`
 				State     string `xml:"State,attr"`
+				ExitCode  *int64 `xml:"ExitCode"`
 			} `xml:"CommandState"`
 		} `xml:"ReceiveResponse"`
 	} `xml:"Body"`
@@ -358,14 +361,21 @@ type Received struct {
 	Chunks []Chunk
 	// Done reports that the command finished (CommandState Done).
 	Done bool
+	// ExitCode is the process exit code a WinRS command ended with.
+	ExitCode *int64
 }
 
 // Receive long-polls the stdout stream of the shell or of a command.
 // A server-side timeout returns an empty Received and no error.
 func (c *Client) Receive(ctx context.Context, shellID, commandID string) (*Received, error) {
-	stream := `<rsp:DesiredStream>stdout</rsp:DesiredStream>`
+	return c.ReceiveStreams(ctx, shellID, commandID, "stdout")
+}
+
+// ReceiveStreams long-polls the named streams ("stdout stderr").
+func (c *Client) ReceiveStreams(ctx context.Context, shellID, commandID, streams string) (*Received, error) {
+	stream := `<rsp:DesiredStream>` + esc(streams) + `</rsp:DesiredStream>`
 	if commandID != "" {
-		stream = `<rsp:DesiredStream CommandId="` + esc(commandID) + `">stdout</rsp:DesiredStream>`
+		stream = `<rsp:DesiredStream CommandId="` + esc(commandID) + `">` + esc(streams) + `</rsp:DesiredStream>`
 	}
 	r, err := c.invoke(ctx, ActionReceive, []Option{{Name: "WSMAN_CMDSHELL_OPTION_KEEPALIVE", Value: "True"}}, shellID, `<rsp:Receive>`+stream+`</rsp:Receive>`, true)
 	if err != nil {
@@ -387,8 +397,84 @@ func (c *Client) Receive(ctx context.Context, shellID, commandID string) (*Recei
 	}
 	if cs := r.Body.ReceiveResponse.CommandState; cs != nil && cs.State == commandDone {
 		out.Done = true
+		out.ExitCode = cs.ExitCode
 	}
 	return out, nil
+}
+
+// CmdShell describes a WinRS (cmd.exe) shell.
+type CmdShell struct {
+	WorkingDirectory string
+	Environment      map[string]string
+	Codepage         int
+	NoProfile        bool
+	IdleTimeout      time.Duration
+}
+
+// SignalCtrlC interrupts a WinRS process.
+const SignalCtrlC = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/ctrl_c"
+
+// CreateCmdShell creates a WinRS shell (the client's ResourceURI must be
+// the cmd shell's) and returns its id.
+func (c *Client) CreateCmdShell(ctx context.Context, s CmdShell) (string, error) {
+	var body strings.Builder
+	body.WriteString(`<rsp:Shell>`)
+	if len(s.Environment) > 0 {
+		body.WriteString(`<rsp:Environment>`)
+		for _, k := range slices.Sorted(maps.Keys(s.Environment)) {
+			body.WriteString(`<rsp:Variable Name="` + esc(k) + `">` + esc(s.Environment[k]) + `</rsp:Variable>`)
+		}
+		body.WriteString(`</rsp:Environment>`)
+	}
+	if s.WorkingDirectory != "" {
+		body.WriteString(`<rsp:WorkingDirectory>` + esc(s.WorkingDirectory) + `</rsp:WorkingDirectory>`)
+	}
+	if s.IdleTimeout > 0 {
+		body.WriteString(`<rsp:IdleTimeOut>` + duration(s.IdleTimeout) + `</rsp:IdleTimeOut>`)
+	}
+	body.WriteString(`<rsp:InputStreams>stdin</rsp:InputStreams><rsp:OutputStreams>stdout stderr</rsp:OutputStreams></rsp:Shell>`)
+	opts := []Option{{Name: "WINRS_NOPROFILE", Value: strings.ToUpper(strconv.FormatBool(s.NoProfile))}}
+	if s.Codepage > 0 {
+		opts = append(opts, Option{Name: "WINRS_CODEPAGE", Value: strconv.Itoa(s.Codepage)})
+	}
+	r, err := c.invoke(ctx, ActionCreate, opts, "", body.String(), false)
+	if err != nil {
+		return "", err
+	}
+	if r.Body.Shell.ShellID == "" {
+		return "", errors.New("wsman: the shell was created without a ShellId")
+	}
+	return r.Body.Shell.ShellID, nil
+}
+
+// CommandLine starts a process in a WinRS shell. The server joins the
+// command and arguments with spaces; cmd.exe parses the line.
+func (c *Client) CommandLine(ctx context.Context, shellID, command string, args []string) (string, error) {
+	var body strings.Builder
+	body.WriteString(`<rsp:CommandLine><rsp:Command>` + esc(command) + `</rsp:Command>`)
+	for _, a := range args {
+		body.WriteString(`<rsp:Arguments>` + esc(a) + `</rsp:Arguments>`)
+	}
+	body.WriteString(`</rsp:CommandLine>`)
+	r, err := c.invoke(ctx, ActionCommand, []Option{{Name: "WINRS_CONSOLEMODE_STDIN", Value: "TRUE"}, {Name: "WINRS_SKIP_CMD_SHELL", Value: "FALSE"}}, shellID, body.String(), false)
+	if err != nil {
+		return "", err
+	}
+	if r.Body.CommandResponse.CommandID == "" {
+		return "", errors.New("wsman: the command started without a CommandId")
+	}
+	return r.Body.CommandResponse.CommandID, nil
+}
+
+// SendInput writes to a command's stdin; end closes it.
+func (c *Client) SendInput(ctx context.Context, shellID, commandID string, data []byte, end bool) error {
+	attr := ""
+	if end {
+		attr = ` End="true"`
+	}
+	body := `<rsp:Send><rsp:Stream Name="stdin" CommandId="` + esc(commandID) + `"` + attr + `>` + base64.StdEncoding.EncodeToString(data) + `</rsp:Stream></rsp:Send>`
+	_, err := c.invoke(ctx, ActionSend, nil, shellID, body, false)
+	return err
 }
 
 // Signal sends a signal code to a command.
