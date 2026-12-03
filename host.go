@@ -333,6 +333,9 @@ func (p *RunspacePool) runHostMethod(ctx context.Context, mi int32, params []any
 		n, err := h.PromptForChoice(ctx, str(0), str(1), choices, int(i32(3)))
 		return int32(n), true, err
 	default:
+		if mi >= hmGetForegroundColor && mi <= hmScrollBufferContents {
+			return p.runRawUIMethod(ctx, mi, params)
+		}
 		return nil, true, fmt.Errorf("host method %d is not supported", mi)
 	}
 	return nil, false, nil

@@ -281,7 +281,7 @@ func (ps *PowerShell) validate() error {
 
 func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (string, error) {
 	p := ps.pool
-	typ, obj := psrpmsg.CreatePipeline, createPipeline(ps.cmds, len(input) == 0, ps.addToHistory, p.cfg.HostUI != nil)
+	typ, obj := psrpmsg.CreatePipeline, createPipeline(ps.cmds, len(input) == 0, ps.addToHistory, p.cfg.HostUI != nil, p.rawState(ctx))
 	if ps.special != nil {
 		typ, obj = ps.special.typ, ps.special.obj
 	}

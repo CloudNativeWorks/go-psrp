@@ -15,26 +15,31 @@ func sessionCapability() *clixml.Object {
 // hostInfo declares the client's host. Without one the server never
 // calls back for Read-Host or prompts, it fails them instead. With one it
 // has a user interface but no raw console (window size, cursor).
-func hostInfo(host bool) *clixml.Object {
-	return &clixml.Object{Extended: []clixml.Property{
-		{Name: "_isHostNull", Value: !host},
-		{Name: "_isHostUINull", Value: !host},
-		{Name: "_isHostRawUINull", Value: true},
-		{Name: "_useRunspaceHost", Value: !host},
-	}}
+func hostInfo(host bool, raw *RawUIState) *clixml.Object {
+	o := &clixml.Object{}
+	if host && raw != nil {
+		o.Extended = append(o.Extended, clixml.Property{Name: "_hostDefaultData", Value: hostDefaultData(*raw)})
+	}
+	o.Extended = append(o.Extended,
+		clixml.Property{Name: "_isHostNull", Value: !host},
+		clixml.Property{Name: "_isHostUINull", Value: !host},
+		clixml.Property{Name: "_isHostRawUINull", Value: !host || raw == nil},
+		clixml.Property{Name: "_useRunspaceHost", Value: !host},
+	)
+	return o
 }
 
 func apartmentState() *clixml.Object {
 	return clixml.Enum("System.Management.Automation.Runspaces.ApartmentState", "UNKNOWN", 2)
 }
 
-func initRunspacePool(minRunspaces, maxRunspaces int32, host bool) *clixml.Object {
+func initRunspacePool(minRunspaces, maxRunspaces int32, host bool, raw *RawUIState) *clixml.Object {
 	return &clixml.Object{Extended: []clixml.Property{
 		{Name: "MinRunspaces", Value: minRunspaces},
 		{Name: "MaxRunspaces", Value: maxRunspaces},
 		{Name: "PSThreadOptions", Value: clixml.Enum("System.Management.Automation.Runspaces.PSThreadOptions", "Default", 0)},
 		{Name: "ApartmentState", Value: apartmentState()},
-		{Name: "HostInfo", Value: hostInfo(host)},
+		{Name: "HostInfo", Value: hostInfo(host, raw)},
 		{Name: "ApplicationArguments", Value: nil},
 	}}
 }
@@ -83,7 +88,7 @@ func (c *command) object() *clixml.Object {
 	}}
 }
 
-func createPipeline(cmds []*command, noInput, addToHistory, host bool) *clixml.Object {
+func createPipeline(cmds []*command, noInput, addToHistory, host bool, raw *RawUIState) *clixml.Object {
 	list := &clixml.Object{TypeNames: []string{psObjectList, "System.Object"}, Kind: clixml.List}
 	for _, c := range cmds {
 		list.Items = append(list.Items, c.object())
@@ -93,7 +98,7 @@ func createPipeline(cmds []*command, noInput, addToHistory, host bool) *clixml.O
 		{Name: "ApartmentState", Value: apartmentState()},
 		{Name: "RemoteStreamOptions", Value: clixml.Enum("System.Management.Automation.Runspaces.RemoteStreamOptions", "AddInvocationInfo", 15)},
 		{Name: "AddToHistory", Value: addToHistory},
-		{Name: "HostInfo", Value: hostInfo(host)},
+		{Name: "HostInfo", Value: hostInfo(host, raw)},
 		{Name: "PowerShell", Value: &clixml.Object{Extended: []clixml.Property{
 			{Name: "IsNested", Value: false},
 			{Name: "ExtraCmds", Value: nil},

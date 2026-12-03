@@ -4,6 +4,12 @@ All notable changes are listed here. The project follows
 [semantic versioning](https://semver.org); before 1.0 minor versions
 may change the API.
 
+## Unreleased
+
+- `HostRawUI`: a host can also be the console (`$Host.UI.RawUI`):
+  colors, cursor, window size and title, `ReadKey`. The `psrp` tool
+  uses the terminal for it.
+
 ## v0.1.0 — 2026-12-03
 
 First release.

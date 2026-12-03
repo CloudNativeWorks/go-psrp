@@ -135,7 +135,7 @@ func (p *RunspacePool) marshal(v any) ([]byte, error) {
 
 func (p *RunspacePool) open(ctx context.Context) error {
 	capData, _ := p.marshal(sessionCapability())
-	initData, err := p.marshal(initRunspacePool(int32(p.cfg.MinRunspaces), int32(p.cfg.MaxRunspaces), p.cfg.HostUI != nil))
+	initData, err := p.marshal(initRunspacePool(int32(p.cfg.MinRunspaces), int32(p.cfg.MaxRunspaces), p.cfg.HostUI != nil, p.rawState(ctx)))
 	if err != nil {
 		return err
 	}

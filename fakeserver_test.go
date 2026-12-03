@@ -300,7 +300,7 @@ func (f *fakeServer) commandMessage(c *fakeCmd, raw []byte) {
 	case psrpmsg.PipelineHostResponse:
 		resp := f.decode(m.Data).(*clixml.Object)
 		c.answers = append(c.answers, resp)
-		if c.name == "Ask" && len(c.answers) == 1 {
+		if strings.HasPrefix(c.name, "Ask") && len(c.answers) == 1 {
 			mr, _ := resp.Property("mr")
 			if me := resp.Object("me"); me != nil {
 				mr = "refused: " + me.Object("Exception").String("Message")
@@ -351,6 +351,10 @@ func (f *fakeServer) run(c *fakeCmd) {
 		// finishes when the answer arrives.
 		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">-100</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>WriteLine2</ToString><I32>16</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST><S>hello host</S></LST></Obj></MS></Obj>`)
 		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">7</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadLine</ToString><I32>11</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST /></Obj></MS></Obj>`)
+	case "AskKey":
+		// SetWindowTitle (no answer), then ReadKey with NoEcho|IncludeKeyDown.
+		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">-100</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>SetWindowTitle</ToString><I32>42</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST><S>new title</S></LST></Obj></MS></Obj>`)
+		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">8</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadKey</ToString><I32>46</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST><I32>6</I32></LST></Obj></MS></Obj>`)
 	case "<metadata>":
 		for _, file := range []string{"server-command-metadata-count.xml", "server-command-metadata-function.xml"} {
 			b, err := os.ReadFile("testdata/" + file)

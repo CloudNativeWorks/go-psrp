@@ -4,19 +4,96 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
+	"unicode"
 
 	psrp "github.com/CloudNativeWorks/go-psrp"
 	"github.com/CloudNativeWorks/go-psrp/clixml"
+	"golang.org/x/term"
 )
 
 // terminalHost answers prompts from the terminal; prompts go to out.
+// It is also the console ($Host.UI.RawUI) with the terminal's size.
 type terminalHost struct {
 	psrp.HostUIBase
-	in  io.Reader
-	out io.Writer
+	in    io.Reader
+	out   io.Writer
+	state *psrp.RawUIState
 }
+
+func (h *terminalHost) RawUI(context.Context) psrp.RawUIState {
+	if h.state == nil {
+		w, ht := 120, 50
+		if f, ok := h.out.(*os.File); ok {
+			if cw, ch, err := term.GetSize(int(f.Fd())); err == nil { //nolint:gosec // a file descriptor fits an int
+				w, ht = cw, ch
+			}
+		}
+		size := psrp.Size{Width: int32(w), Height: int32(ht)} //nolint:gosec // terminal sizes are small
+		h.state = &psrp.RawUIState{
+			ForegroundColor: psrp.ColorGray, BackgroundColor: psrp.ColorBlack, CursorSize: 25,
+			BufferSize: psrp.Size{Width: size.Width, Height: 9999}, WindowSize: size,
+			MaxWindowSize: size, MaxPhysicalWindowSize: size, WindowTitle: "psrp",
+		}
+	}
+	return *h.state
+}
+
+func (h *terminalHost) SetRawUI(_ context.Context, field string, s psrp.RawUIState) {
+	h.state = &s
+	if field == "WindowTitle" {
+		fmt.Fprintf(h.out, "\x1b]0;%s\x07", s.WindowTitle)
+	}
+}
+
+// ReadKey reads one byte from a terminal in raw mode (one line otherwise).
+func (h *terminalHost) ReadKey(_ context.Context, opts psrp.ReadKeyOptions) (psrp.KeyInfo, error) {
+	var b [1]byte
+	if f, ok := h.in.(*os.File); ok && term.IsTerminal(int(f.Fd())) { //nolint:gosec // as above
+		old, err := term.MakeRaw(int(f.Fd())) //nolint:gosec // as above
+		if err != nil {
+			return psrp.KeyInfo{}, err
+		}
+		_, err = f.Read(b[:])
+		_ = term.Restore(int(f.Fd()), old) //nolint:gosec // as above
+		if err != nil {
+			return psrp.KeyInfo{}, err
+		}
+	} else {
+		line, err := readLine(h.in)
+		if err != nil {
+			return psrp.KeyInfo{}, err
+		}
+		if line != "" {
+			b[0] = line[0]
+		} else {
+			b[0] = '\r'
+		}
+	}
+	if opts&psrp.ReadKeyNoEcho == 0 && b[0] >= ' ' {
+		fmt.Fprintf(h.out, "%c", b[0])
+	}
+	return keyInfo(rune(b[0])), nil
+}
+
+// keyInfo maps an ASCII character to a key press: letters and digits use
+// their own virtual key code, Enter is 0x0D.
+func keyInfo(r rune) psrp.KeyInfo {
+	k := psrp.KeyInfo{Character: r, KeyDown: true}
+	switch {
+	case r == '\r' || r == '\n':
+		k.Character, k.VirtualKeyCode = '\r', 0x0D
+	case unicode.IsLetter(r) && r < 128:
+		k.VirtualKeyCode = unicode.ToUpper(r)
+	case r >= '0' && r <= '9', r == ' ':
+		k.VirtualKeyCode = r
+	}
+	return k
+}
+
+func (h *terminalHost) FlushInputBuffer(context.Context) {}
 
 func (h *terminalHost) ReadLine(context.Context) (string, error) { return readLine(h.in) }
 

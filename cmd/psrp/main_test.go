@@ -79,3 +79,20 @@ func TestUsage(t *testing.T) {
 		t.Fatalf("code %d, output %q", code, out.String())
 	}
 }
+
+func TestKeyInfo(t *testing.T) {
+	if k := keyInfo('q'); k.VirtualKeyCode != 'Q' || k.Character != 'q' || !k.KeyDown {
+		t.Fatalf("%+v", k)
+	}
+	if k := keyInfo('\n'); k.VirtualKeyCode != 0x0D || k.Character != '\r' {
+		t.Fatalf("%+v", k)
+	}
+	h := &terminalHost{in: strings.NewReader("x\n"), out: &bytes.Buffer{}}
+	if s := h.RawUI(t.Context()); s.WindowSize.Width != 120 {
+		t.Fatalf("%+v", s)
+	}
+	k, err := h.ReadKey(t.Context(), 0)
+	if err != nil || k.Character != 'x' {
+		t.Fatalf("%+v %v", k, err)
+	}
+}

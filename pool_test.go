@@ -20,8 +20,8 @@ func TestMessagesMatchPypsrp(t *testing.T) {
 		v    *clixml.Object
 	}{
 		{"pypsrp-session-capability.xml", sessionCapability()},
-		{"pypsrp-init-runspacepool.xml", initRunspacePool(1, 1, false)},
-		{"pypsrp-create-pipeline-get-item.xml", createPipeline([]*command{{text: "Get-Item", args: []arg{{"Path", `C:\Windows`}}}}, true, false, false)},
+		{"pypsrp-init-runspacepool.xml", initRunspacePool(1, 1, false, nil)},
+		{"pypsrp-create-pipeline-get-item.xml", createPipeline([]*command{{text: "Get-Item", args: []arg{{"Path", `C:\Windows`}}}}, true, false, false, nil)},
 		{"pypsrp-get-command-metadata.xml", commandMetadataRequest(CommandQuery{Types: CommandAll})},
 	} {
 		want, err := os.ReadFile("testdata/" + tc.file)
@@ -316,7 +316,7 @@ func TestFakeHostCall(t *testing.T) {
 
 func TestHostInfoMessages(t *testing.T) {
 	for _, host := range []bool{false, true} {
-		o := initRunspacePool(1, 3, host).Object("HostInfo")
+		o := initRunspacePool(1, 3, host, nil).Object("HostInfo")
 		if v, _ := o.Property("_isHostNull"); v != !host {
 			t.Errorf("host %v: _isHostNull %v", host, v)
 		}
@@ -327,7 +327,78 @@ func TestHostInfoMessages(t *testing.T) {
 			t.Errorf("host %v: raw UI %v", host, v)
 		}
 	}
-	if v, _ := initRunspacePool(2, 5, false).Property("MaxRunspaces"); v != int32(5) {
+	if v, _ := initRunspacePool(2, 5, false, nil).Property("MaxRunspaces"); v != int32(5) {
 		t.Fatalf("MaxRunspaces %v", v)
+	}
+}
+
+type fakeRawHost struct {
+	fakeHost
+	state RawUIState
+	opts  ReadKeyOptions
+}
+
+func (h *fakeRawHost) RawUI(context.Context) RawUIState { return h.state }
+func (h *fakeRawHost) SetRawUI(_ context.Context, _ string, s RawUIState) {
+	h.state = s
+}
+func (h *fakeRawHost) ReadKey(_ context.Context, o ReadKeyOptions) (KeyInfo, error) {
+	h.opts = o
+	return KeyInfo{VirtualKeyCode: 0x42, Character: 'b', KeyDown: true}, nil
+}
+func (h *fakeRawHost) FlushInputBuffer(context.Context) {}
+
+func TestFakeRawUI(t *testing.T) {
+	_, cfg := newFakeServer(t)
+	h := &fakeRawHost{state: RawUIState{WindowTitle: "old"}}
+	cfg.HostUI = h
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := pool.PowerShell().AddCommand("AskKey").Invoke(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := res.Output[0].(*clixml.Object)
+	if v, _ := k.Property("virtualKeyCode"); v != int32(0x42) || h.opts != ReadKeyNoEcho|ReadKeyIncludeKeyDown || h.state.WindowTitle != "new title" {
+		t.Fatalf("key %v opts %d state %+v", k, h.opts, h.state)
+	}
+	if c, _ := k.Property("character"); c != clixml.Char('b') {
+		t.Fatalf("character %#v", c)
+	}
+}
+
+func TestHostDefaultData(t *testing.T) {
+	s := RawUIState{ForegroundColor: ColorYellow, CursorPosition: Coordinates{1, 2}, WindowSize: Size{80, 25}, WindowTitle: "t"}
+	hi := initRunspacePool(1, 1, true, &s).Object("HostInfo")
+	if v, _ := hi.Property("_isHostRawUINull"); v != false {
+		t.Fatal("raw UI declared missing")
+	}
+	data := hi.Object("_hostDefaultData").Object("data")
+	if len(data.Dict) != 10 {
+		t.Fatalf("%d entries", len(data.Dict))
+	}
+	get := func(k int32) *clixml.Object {
+		v, _ := data.Lookup(fmt.Sprint(k))
+		for _, e := range data.Dict {
+			if e.Key == k {
+				v = e.Value
+			}
+		}
+		return v.(*clixml.Object)
+	}
+	if v, _ := get(0).Property("V"); v != ColorYellow {
+		t.Fatalf("foreground %v", v)
+	}
+	if propI32(get(2).Object("V"), "y") != 2 || propI32(get(6).Object("V"), "width") != 80 || get(9).String("V") != "t" {
+		t.Fatal("coordinates, size or title wrong")
+	}
+	// Round trip through CLIXML like the server reads it.
+	b, err := clixml.Marshal(hi, nil)
+	if err != nil || !strings.Contains(string(b), `<S N="T">System.Management.Automation.Host.Size</S>`) {
+		t.Fatalf("%v %s", err, b)
 	}
 }

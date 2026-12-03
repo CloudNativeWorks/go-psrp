@@ -164,6 +164,13 @@ pool, err := psrp.Open(ctx, psrp.Config{ /* ... */ HostUI: answers{}})
 An error returned from a method reaches the command as a
 `HostException`.
 
+If the same value also implements `HostRawUI`, the host has a console:
+`$Host.UI.RawUI` reports your colors, cursor, window size and title
+(the server reads them from the state you return, sent with every
+pipeline), changes come back through `SetRawUI`, and `ReadKey` /
+"press any key" read a key from you. The screen buffer itself
+(`GetBufferContents`) is not modelled.
+
 ### Running pipelines in parallel
 
 A pool is safe for concurrent use. The server runs as many pipelines at
@@ -220,8 +227,7 @@ v, ok := o.Property("Length")
 ## Not supported (yet)
 
 CredSSP, certificate authentication, Kerberos delegation, disconnecting
-and reconnecting runspace pools, the raw console part of the host
-(window size, cursor, `ReadKey`), Kerberos message
+and reconnecting runspace pools, the console screen buffer, Kerberos message
 encryption with RC4 keys (use HTTPS for RC4-only accounts), the
 PowerShell 7 SSH transport.
 
