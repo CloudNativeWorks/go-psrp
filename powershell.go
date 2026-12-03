@@ -390,7 +390,7 @@ func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (
 	p.mu.Unlock()
 
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
-	cmdID, err := p.ws.Command(rctx, p.shellID, upper(pid), base64.StdEncoding.EncodeToString(first[0]))
+	cmdID, err := p.sh.Command(rctx, p.shellID, upper(pid), base64.StdEncoding.EncodeToString(first[0]))
 	cancel()
 	if err != nil {
 		return "", fmt.Errorf("psrp: start pipeline: %w", err)
@@ -424,7 +424,7 @@ func packFragments(frags [][]byte, max int) [][]byte {
 func (p *RunspacePool) signal(ctx context.Context, cmdID, code string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	err := p.ws.Signal(ctx, p.shellID, cmdID, code)
+	err := p.sh.Signal(ctx, p.shellID, cmdID, code)
 	if err != nil {
 		p.log.Debug("signal failed", "code", code, "err", err)
 	}

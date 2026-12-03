@@ -28,9 +28,12 @@ jobs:
         run: python -m pip install --quiet pyspnego==0.12.4
       - name: Vet
         run: go vet ./...
+      - name: PowerShell 7 (out-of-process transport tests)
+        run: pwsh -Version
       - name: Test
         env:
           GOPSRP_PYTHON: python
+          GOPSRP_PWSH: pwsh
         run: go test -race -count=1 -coverprofile=cover.out ./...
       - name: Coverage
         run: go tool cover -func=cover.out | tail -1 >> "$GITHUB_STEP_SUMMARY"
@@ -50,7 +53,10 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
+      - run: pwsh -Version
       - run: go test -count=1 ./...
+        env:
+          GOPSRP_PWSH: pwsh
 
   lint:
     runs-on: ubuntu-latest

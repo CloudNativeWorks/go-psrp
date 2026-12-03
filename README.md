@@ -63,6 +63,9 @@ res, err := pool.PowerShell().
 
   Kerberos needs no `krb5.conf`: the configuration is built in memory and
   the KDCs come from DNS SRV records or `KerberosConfig.KDCs`.
+- PowerShell 7 over SSH (`Config.SSH`, the `powershell` subsystem) and a
+  local PowerShell process (`Config.Process`, `pwsh -s`), with the same
+  API as WinRM.
 - WinRS: `OpenShell` runs programs under cmd.exe without PowerShell,
   with their raw stdout and stderr, stdin and exit code.
 - File transfer: `CopyFile` and `FetchFile` stream a file of any size
@@ -287,6 +290,27 @@ target file as it was. Measured over a 180 ms round-trip link to
 Windows Server 2022: 5 MiB copied in 9 s and fetched in 26 s; each
 Receive carries 128 KiB of output, so the round trip sets the pace.
 
+### PowerShell 7 over SSH, or a local process
+
+```go
+hostKey, _, _, _, _ := ssh.ParseAuthorizedKey(knownKey) // golang.org/x/crypto/ssh
+pool, err := psrp.Open(ctx, psrp.Config{
+	Host: "linux01.corp.example.com", Username: "deploy", Password: password,
+	SSH: &psrp.SSHOptions{
+		HostKeyCallback:   ssh.FixedHostKey(hostKey), // or knownhosts.New(...)
+		HostKeyAlgorithms: []string{hostKey.Type()},
+		Signers:           signers, // key authentication, tried first
+	},
+})
+
+local, err := psrp.Open(ctx, psrp.Config{Process: []string{"pwsh", "-s", "-NoLogo", "-NoProfile"}})
+```
+
+The server's `sshd_config` needs the subsystem, as for PowerShell's own
+SSH remoting: `Subsystem powershell /usr/bin/pwsh -sshs -NoLogo -NoProfile`
+(on Windows, the path of `pwsh.exe`). Everything above works the same;
+disconnecting, `ListPools` and `Connect` are WinRM only.
+
 ### Running programs without PowerShell (WinRS)
 
 ```go
@@ -441,7 +465,7 @@ Forwarding your Kerberos ticket to the server (unconstrained delegation;
 use CredSSP or resource-based constrained delegation, see above), the
 console screen buffer (`GetBufferContents`; Windows PowerShell 5.1 never
 asks for it), Kerberos message encryption with RC4 keys (use HTTPS for
-RC4-only accounts), the PowerShell 7 SSH transport.
+RC4-only accounts), named-pipe and Hyper-V socket transports.
 
 ## Compatibility
 
@@ -469,6 +493,8 @@ Live tests run against a real host when these are set:
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM tests over HTTP and HTTPS |
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests (password and keytab) |
 | `GOPSRP_KRB_CCACHE` | Kerberos with a credential cache made by `kinit` |
+| `GOPSRP_PWSH` | A local PowerShell 7 (`pwsh`, or e.g. `docker run --rm -i <image> pwsh`) for the out-of-process transport |
+| `GOPSRP_SSH_HOST`, `GOPSRP_SSH_PORT`, `GOPSRP_SSH_USER`, `GOPSRP_SSH_PASSWORD`, `GOPSRP_SSH_HOSTKEY`, `GOPSRP_SSH_KEY` | PowerShell 7 over SSH |
 | `GOPSRP_CREDSSP_SHARE` | CredSSP tests: a UNC path on another machine (needs CredSSP allowed on the server); with the Kerberos variables also CredSSP with Kerberos inside |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate test (certificate mapped to that local account) |
 | `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |

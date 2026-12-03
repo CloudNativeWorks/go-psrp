@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/CloudNativeWorks/go-psrp/clixml"
+	"github.com/CloudNativeWorks/go-psrp/internal/outofproc"
 	"github.com/CloudNativeWorks/go-psrp/internal/psrpmsg"
 	"github.com/CloudNativeWorks/go-psrp/internal/transport"
 	"github.com/CloudNativeWorks/go-psrp/internal/wsman"
@@ -37,8 +38,10 @@ const (
 type RunspacePool struct {
 	cfg     Config
 	log     *slog.Logger
-	tr      *transport.Transport
-	ws      *wsman.Client
+	tr      *transport.Transport // WinRM only
+	ws      *wsman.Client        // WinRM only: disconnecting, listing pools
+	sh      shellConn            // the shell operations, over WinRM or out of process
+	oop     *outofproc.Client    // SSH or a local process
 	id      clixml.GUID
 	shellID string
 
@@ -75,16 +78,45 @@ func upper(g clixml.GUID) string { return strings.ToUpper(g.String()) }
 
 // Open creates a runspace pool on the host and waits until it is open.
 func Open(ctx context.Context, cfg Config) (*RunspacePool, error) {
-	p, err := newPool(cfg)
+	var p *RunspacePool
+	var err error
+	if cfg.SSH != nil || len(cfg.Process) > 0 {
+		p, err = newOutOfProcPool(ctx, cfg)
+	} else {
+		p, err = newPool(cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if err := p.open(ctx); err != nil {
-		_ = p.tr.Close()
+		p.closeTransport()
 		return nil, err
 	}
 	return p, nil
 }
+
+// shellConn is what the pool needs of its transport: WSMan's shell
+// operations, or the out-of-process packets that stand in for them.
+type shellConn interface {
+	CreateShell(ctx context.Context, shellID string, options []wsman.Option, creation string, idleTimeout time.Duration) (string, error)
+	Command(ctx context.Context, shellID, commandID, args string) (string, error)
+	Send(ctx context.Context, shellID, commandID, stream string, data []byte) error
+	Receive(ctx context.Context, shellID, commandID string) (*wsman.Received, error)
+	Signal(ctx context.Context, shellID, commandID, code string) error
+	Delete(ctx context.Context, shellID string) error
+}
+
+func (p *RunspacePool) closeTransport() {
+	if p.tr != nil {
+		_ = p.tr.Close()
+	}
+	if p.oop != nil {
+		_ = p.oop.Close()
+	}
+}
+
+// errWinRMOnly refuses what only the WinRM transport offers.
+var errWinRMOnly = errors.New("psrp: only a WinRM connection can do this (not SSH or a local process)")
 
 // newPool prepares a pool and its transport without contacting the server.
 func newPool(cfg Config) (*RunspacePool, error) {
@@ -125,6 +157,7 @@ func newPool(cfg Config) (*RunspacePool, error) {
 			DataLocale:       cfg.DataLocale,
 		},
 	}
+	p.sh = p.ws
 	p.frag.MaxSize = p.fragmentSizeFor(envelopeV20)
 	return p, nil
 }
@@ -179,7 +212,7 @@ func (p *RunspacePool) open(ctx context.Context) error {
 	p.mu.Unlock()
 
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
-	shellID, err := p.ws.CreateShell(rctx, upper(p.id),
+	shellID, err := p.sh.CreateShell(rctx, upper(p.id),
 		[]wsman.Option{{Name: "protocolversion", Value: "2.3", MustComply: true}},
 		base64.StdEncoding.EncodeToString(blobs[0]), p.cfg.IdleTimeout)
 	cancel()
@@ -224,7 +257,7 @@ func (p *RunspacePool) poolMessage(m *psrpmsg.Message) (done bool, err error) {
 	case psrpmsg.SessionCapability:
 		if s, ok := o.Property("protocolversion"); ok {
 			p.ProtocolVersion = fmt.Sprint(s)
-			if versionAtLeast(p.ProtocolVersion, 2, 2) {
+			if p.ws != nil && versionAtLeast(p.ProtocolVersion, 2, 2) {
 				p.ws.MaxEnvelopeSize = envelopeV22
 				p.mu.Lock()
 				p.frag.MaxSize = p.fragmentSizeFor(envelopeV22)
@@ -308,13 +341,13 @@ func (p *RunspacePool) unmarshal(data []byte) (any, error) {
 func (p *RunspacePool) send(ctx context.Context, commandID, stream string, data []byte) error {
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
 	defer cancel()
-	return p.ws.Send(rctx, p.shellID, commandID, stream, data)
+	return p.sh.Send(rctx, p.shellID, commandID, stream, data)
 }
 
 // receive runs one Receive and returns the messages it completed.
 func (p *RunspacePool) receive(ctx context.Context, commandID string, defrag *psrpmsg.Defragmenter) ([]*psrpmsg.Message, bool, error) {
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
-	r, err := p.ws.Receive(rctx, p.shellID, commandID)
+	r, err := p.sh.Receive(rctx, p.shellID, commandID)
 	cancel()
 	if err != nil {
 		return nil, false, err
@@ -386,13 +419,13 @@ func (p *RunspacePool) Close(ctx context.Context) error {
 	disconnected := p.disconnected
 	p.mu.Unlock()
 	p.stopPump()
-	defer func() { _ = p.tr.Close() }()
+	defer p.closeTransport()
 	if p.shellID == "" || disconnected {
 		return nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
 	defer cancel()
-	return p.ws.Delete(rctx, p.shellID)
+	return p.sh.Delete(rctx, p.shellID)
 }
 
 // PowerShell returns a new, empty pipeline builder on this pool.

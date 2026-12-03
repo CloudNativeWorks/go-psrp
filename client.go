@@ -1,7 +1,8 @@
 // Package psrp is a PowerShell Remoting Protocol (MS-PSRP) client.
 //
-// It opens a runspace pool on a Windows host over WinRM (WS-Management)
-// and runs PowerShell commands as command objects, which is what Just
+// It opens a runspace pool on a Windows host over WinRM (WS-Management),
+// on PowerShell 7 over SSH or in a local PowerShell process, and runs
+// PowerShell commands as command objects, which is what Just
 // Enough Administration (JEA) endpoints require: parameters travel as
 // typed objects (strings, byte arrays, SecureStrings, ...), never as
 // script text.
@@ -174,6 +175,12 @@ type Config struct {
 	// HostUI answers Read-Host, prompts and Get-Credential; nil tells the
 	// server there is no host, so such commands fail instead of waiting.
 	HostUI HostUI
+
+	// SSH, when set, connects to PowerShell 7 over SSH instead of WinRM.
+	SSH *SSHOptions
+	// Process, when set, runs PowerShell locally in server mode, e.g.
+	// {"pwsh", "-s", "-NoLogo", "-NoProfile"}, instead of connecting.
+	Process []string
 
 	Logger *slog.Logger
 }

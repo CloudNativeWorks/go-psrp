@@ -37,6 +37,9 @@ func (p *RunspacePool) setDisconnected(v bool) {
 // server keeps the disconnected pool (0: the session configuration's
 // default). Needs PowerShell 3 or later on the server.
 func (p *RunspacePool) Disconnect(ctx context.Context, idleTimeout time.Duration) error {
+	if p.ws == nil {
+		return errWinRMOnly
+	}
 	if !versionAtLeast(p.ProtocolVersion, 2, 2) {
 		return fmt.Errorf("psrp: the server speaks protocol %s; disconnecting needs 2.2 or later", p.ProtocolVersion)
 	}
@@ -96,11 +99,17 @@ type PoolInfo struct {
 // ListPools lists the runspace pools the user has on the server for the
 // configured session configuration, connected or not.
 func ListPools(ctx context.Context, cfg Config) ([]PoolInfo, error) {
+	if cfg.SSH != nil || len(cfg.Process) > 0 {
+		return nil, errWinRMOnly
+	}
+	if cfg.SSH != nil || len(cfg.Process) > 0 {
+		return nil, errWinRMOnly
+	}
 	p, err := newPool(cfg)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = p.tr.Close() }()
+	defer func() { p.closeTransport() }()
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	shells, err := p.ws.Shells(rctx)
@@ -171,7 +180,7 @@ func Connect(ctx context.Context, cfg Config, poolID string) (*RunspacePool, err
 	p.shellID = strings.ToUpper(poolID)
 	p.newClient = true
 	if err := p.connect(ctx); err != nil {
-		_ = p.tr.Close()
+		p.closeTransport()
 		return nil, err
 	}
 	return p, nil

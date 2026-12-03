@@ -38,6 +38,10 @@ may change the API.
   proxy authentication), `ProxyFromEnvironment`, `ProxyURL`.
 - `Config.ConnectRetries` retries a failed connect.
 - `psrp` tool: `-keytab`, `-ccache`, `-proxy`, `-locale`.
+- PowerShell 7 over SSH (`Config.SSH`) and a local PowerShell process
+  (`Config.Process`): PowerShell's out-of-process transport. Checked
+  against PowerShell 7.4 in server mode and through sshd with password
+  and key authentication.
 - `OpenShell`: WinRS (cmd.exe) programs with stdin, raw stdout and
   stderr and the exit code (`Run`, `Exec`); `psrp -winrs`.
 - `CopyFile` and `FetchFile`: file transfer in 1 MiB pieces checked with
