@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -235,8 +236,18 @@ func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte,
 // deadConnection reports errors of a connection the server had already
 // closed.
 func deadConnection(err error) bool {
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "connection reset")
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	// Windows reports a connection the peer closed as WSAECONNRESET
+	// (10054) or WSAECONNABORTED (10053), which syscall's portable
+	// errors do not match there.
+	var errno syscall.Errno
+	if errors.As(err, &errno) && (errno == 10053 || errno == 10054) {
+		return true
+	}
+	return strings.Contains(err.Error(), "connection reset")
 }
 
 func (t *Transport) take(ctx context.Context) (*lane, error) {
