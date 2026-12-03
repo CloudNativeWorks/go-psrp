@@ -1,0 +1,11 @@
+name: Feature request
+description: Something go-psrp should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need to do?
+      description: The task, and how you do it today (pypsrp, Invoke-Command, ...).
+    validations:
+      required: true

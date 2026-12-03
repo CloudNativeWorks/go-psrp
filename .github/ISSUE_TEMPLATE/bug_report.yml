@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work against a Windows host
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove host names, user names and anything secret from logs.
+        `Config.Logger` with a debug level shows the WinRM exchange without message bodies.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The code you ran, what you expected and what you got (full error text).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: go-psrp version
+      placeholder: v0.1.0 or a commit
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Server
+      description: Windows version and $PSVersionTable.PSVersion
+      placeholder: Windows Server 2022, PowerShell 5.1.20348
+    validations:
+      required: true
+  - type: dropdown
+    id: auth
+    attributes:
+      label: Authentication and transport
+      multiple: true
+      options: [NTLM, Kerberos, Basic, HTTP (5985), HTTPS (5986), JEA endpoint]
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug log
+      render: text

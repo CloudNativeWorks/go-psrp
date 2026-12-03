@@ -1,0 +1,35 @@
+# Contributing
+
+Thanks for helping. Issues and pull requests are welcome.
+
+## Running the tests
+
+```sh
+go test -race ./...        # offline: fake WinRM server + captured pypsrp bytes
+golangci-lint run          # same settings as CI (.golangci.yml)
+```
+
+With [pyspnego](https://github.com/jborean93/pyspnego) installed, point
+`GOPSRP_PYTHON` at that Python to check the NTLM code against an
+independent implementation.
+
+The live tests run against a real Windows host when these are set; they
+are skipped otherwise:
+
+| Variable | Tests |
+|---|---|
+| `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM over HTTP and HTTPS, host callbacks, large data, concurrency |
+| `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos (use `GODEBUG=netdns=go` on macOS for `/etc/hosts` names) |
+| `GOPSRP_JEA_ENDPOINT` | JEA, see [testdata/jea](testdata/jea/README.md) |
+
+Use a test machine: the live tests create and remove temporary files.
+
+## Guidelines
+
+- Protocol behaviour must be backed by something real: a capture from
+  PowerShell or pypsrp, a measurement against a Windows host, or the
+  MS-PSRP / MS-WSMV specification. Say which in the pull request.
+- Every protocol change gets an offline test, so CI can run it.
+- Keep the public API small and documented; behaviour a caller can
+  observe goes into the README too.
+- No secrets in logs or error messages.

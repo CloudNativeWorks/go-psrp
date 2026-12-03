@@ -1,5 +1,9 @@
 # go-psrp
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/CloudNativeWorks/go-psrp.svg)](https://pkg.go.dev/github.com/CloudNativeWorks/go-psrp)
+[![CI](https://github.com/CloudNativeWorks/go-psrp/actions/workflows/ci.yml/badge.svg)](https://github.com/CloudNativeWorks/go-psrp/actions/workflows/ci.yml)
+[![Go Report Card](https://goreportcard.com/badge/github.com/CloudNativeWorks/go-psrp)](https://goreportcard.com/report/github.com/CloudNativeWorks/go-psrp)
+
 A pure Go client for the PowerShell Remoting Protocol
 ([MS-PSRP](https://learn.microsoft.com/openspecs/windows_protocols/ms-psrp/))
 over WinRM ([MS-WSMV](https://learn.microsoft.com/openspecs/windows_protocols/ms-wsmv/)).
@@ -76,6 +80,26 @@ go get github.com/CloudNativeWorks/go-psrp
 ```
 
 Requires Go 1.27 or later.
+
+### Command-line tool
+
+`cmd/psrp` runs commands the way `Invoke-Command` does, and is a quick
+way to check an endpoint:
+
+```sh
+go install github.com/CloudNativeWorks/go-psrp/cmd/psrp@latest
+
+export PSRP_USER='EXAMPLE\admin'          # PSRP_PASSWORD, or it asks
+psrp -host web01 Get-Service -Name W3SVC
+psrp -host web01 -tls -endpoint CertDeploy -commands
+psrp -host web01 -c 'Get-ChildItem C:\inetpub | Select-Object Name, Length' -json
+psrp -host web01 -endpoint CertDeploy -secure Password Install-SiteCertificate -Pfx @site.pfx
+```
+
+Parameters follow the command name (`-Name value`, `-Switch`,
+positional); `@path` sends a file as `byte[]`; `-secure Name` asks for a
+value without echo and sends it as a `SecureString`. Prompts from the
+command (`Read-Host`, `-Confirm`) are answered on the terminal.
 
 ## Usage
 
@@ -201,6 +225,11 @@ and reconnecting runspace pools, the raw console part of the host
 encryption with RC4 keys (use HTTPS for RC4-only accounts), the
 PowerShell 7 SSH transport.
 
+## Compatibility
+
+Tested against Windows Server 2022 with Windows PowerShell 5.1 (protocol
+2.3): NTLM and Kerberos over HTTP and HTTPS, and a JEA endpoint.
+
 ## Testing
 
 `go test ./...` runs offline: a fake WinRM server in the tests plays the
@@ -218,12 +247,17 @@ Live tests run against a real host when these are set:
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests |
 | `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |
 
-They have been run against Windows Server 2022 (PowerShell 5.1).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Acknowledgements
 
 The protocol handling follows pypsrp and pyspnego by Jordan Borean (MIT),
 which were also used to capture reference traffic for the tests.
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Report security problems privately, see [SECURITY.md](SECURITY.md).
 
 ## License
 

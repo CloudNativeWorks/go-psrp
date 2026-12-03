@@ -59,7 +59,10 @@ func (t CommandType) String() string {
 
 // CommandQuery selects the commands GetCommandMetadata describes.
 type CommandQuery struct {
-	// Names are command names, wildcards allowed; empty means "*".
+	// Names are command names, wildcards allowed; empty means "*". On a
+	// full endpoint a wildcard matches commands of modules already loaded
+	// in the session, while an exact name also finds a command whose
+	// module is not loaded yet.
 	Names []string
 	// Types restricts the kinds of commands; zero means CommandDefault.
 	Types CommandType

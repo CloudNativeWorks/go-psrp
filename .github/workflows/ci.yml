@@ -17,6 +17,10 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
+      - name: Check formatting and go.mod
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go mod tidy -diff
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -27,11 +31,26 @@ jobs:
       - name: Test
         env:
           GOPSRP_PYTHON: python
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -coverprofile=cover.out ./...
+      - name: Coverage
+        run: go tool cover -func=cover.out | tail -1 >> "$GITHUB_STEP_SUMMARY"
       - name: Fuzz (short)
         run: |
           go test -run '^$' -fuzz FuzzUnmarshal -fuzztime 20s ./clixml
           go test -run '^$' -fuzz FuzzDefragment -fuzztime 20s ./internal/psrpmsg
+
+  test-other-os:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - run: go test -count=1 ./...
 
   lint:
     runs-on: ubuntu-latest

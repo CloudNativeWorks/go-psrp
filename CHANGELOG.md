@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes are listed here. The project follows
+[semantic versioning](https://semver.org); before 1.0 minor versions
+may change the API.
+
+## v0.1.0 — 2026-12-03
+
+First release.
+
+- Runspace pools over WinRM: NTLMv2 (MIC, channel binding) and Kerberos
+  (mutual authentication, channel binding) with HTTP message encryption
+  or HTTPS; Basic over HTTPS.
+- Pipelines of commands with named and positional parameters, switches,
+  pipeline input and scripts; every stream collected (`Invoke`) or
+  streamed (`Events`).
+- CLIXML serialization of the PowerShell primitive types, objects,
+  lists, dictionaries, enums and references; `SecureString` with the
+  PSRP session key exchange.
+- Fragmentation both ways (multi-megabyte `byte[]` in and out), long
+  commands past the WinRM operation timeout, cancellation that stops the
+  pipeline on the server.
+- JEA endpoints, verified against a real one.
+- `GetCommandMetadata` lists the commands an endpoint offers.
+- Host callbacks (`Config.HostUI`): Read-Host, prompts, `-Confirm`,
+  Get-Credential, `$Host.UI` output.
+- `Config.MinRunspaces` / `MaxRunspaces`.
+- `psrp` command-line tool (`cmd/psrp`).

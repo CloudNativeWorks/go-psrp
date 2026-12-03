@@ -9,6 +9,12 @@ linters:
     - unconvert
     - unparam
   settings:
+    errcheck:
+      # Terminal output of the command-line tool.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
     revive:
       rules:
         - name: exported

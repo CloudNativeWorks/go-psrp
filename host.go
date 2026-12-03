@@ -31,8 +31,10 @@ type HostUI interface {
 	PromptForChoice(ctx context.Context, caption, message string, choices []ChoiceDescription, defaultChoice int) (int, error)
 	// PromptForCredential answers Get-Credential.
 	PromptForCredential(ctx context.Context, caption, message, userName, targetName string) (*Credential, error)
-	// Write receives text written to the host ($Host.UI.Write* methods).
-	// Write-Host goes to the information stream instead.
+	// Write receives text written to the host: $Host.UI.Write* calls, and
+	// also, because the server's runtime echoes them to its host, the
+	// warning, verbose and debug messages and Write-Host text the command
+	// writes (which arrive on their streams as well).
 	Write(ctx context.Context, w HostWrite)
 	// WriteProgress receives progress sent to the host.
 	WriteProgress(ctx context.Context, sourceID int64, r *ProgressRecord)

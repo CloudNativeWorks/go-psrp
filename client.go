@@ -14,6 +14,13 @@
 //	res, err := pool.PowerShell().
 //		AddCommand("Get-Item").AddParameter("Path", `C:\Windows`).
 //		Invoke(ctx)
+//
+// Invoke collects every stream; Events yields records as they arrive.
+// Config.HostUI answers Read-Host, prompts and Get-Credential;
+// RunspacePool.GetCommandMetadata lists what an endpoint offers. The
+// clixml package maps Go values to PowerShell types and back.
+//
+// The cmd/psrp command runs commands from a terminal.
 package psrp
 
 import (

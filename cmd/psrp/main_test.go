@@ -1,0 +1,81 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/CloudNativeWorks/go-psrp/clixml"
+)
+
+func TestParseCommand(t *testing.T) {
+	files := map[string][]byte{"a.pfx": {1, 2, 3}}
+	read := func(p string) ([]byte, error) {
+		if b, ok := files[p]; ok {
+			return b, nil
+		}
+		return nil, fmt.Errorf("no file %s", p)
+	}
+	c, err := parseCommand(strings.Fields(`Install-Cert -Pfx @a.pfx -Force -Count -3 positional -Confirm:$false -Name x -Last`), read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fmt.Sprintf("%s %v", c.name, c.args)
+	want := "Install-Cert [{Pfx [1 2 3]} {Force true} {Count -3} { positional} {Confirm false} {Name x} {Last true}]"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if _, err := parseCommand([]string{"-Name", "x"}, read); err == nil {
+		t.Fatal("parameter without a command accepted")
+	}
+	if _, err := parseCommand([]string{"X", "-P", "@missing"}, read); err == nil {
+		t.Fatal("missing file accepted")
+	}
+}
+
+func TestPlain(t *testing.T) {
+	o := &clixml.Object{
+		TypeNames: []string{"System.IO.FileInfo"},
+		Adapted:   []clixml.Property{{Name: "Name", Value: "a.txt"}, {Name: "Length", Value: int64(5)}},
+		Extended: []clixml.Property{
+			{Name: "Mode", Value: clixml.Enum("X", "Archive", 32)},
+			{Name: "Tags", Value: &clixml.Object{Kind: clixml.List, Items: []any{"x", int32(1)}}},
+			{Name: "Map", Value: &clixml.Object{IsDict: true, Dict: []clixml.Entry{{Key: "k", Value: "v"}}}},
+			{Name: "Secret", Value: clixml.SecureString("hidden")},
+		},
+	}
+	b, err := json.Marshal(plain(o))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"Length":5,"Map":{"k":"v"},"Mode":"Archive","Name":"a.txt","Secret":"System.Security.SecureString","Tags":["x",1]}`
+	if string(b) != want {
+		t.Fatalf("got  %s\nwant %s", b, want)
+	}
+	var buf bytes.Buffer
+	printOutput(&buf, o, false)
+	if !strings.Contains(buf.String(), "Name   : a.txt") || strings.Contains(buf.String(), "hidden") {
+		t.Fatalf("text output:\n%s", buf.String())
+	}
+}
+
+func TestHotkey(t *testing.T) {
+	for _, tc := range []struct{ label, want string }{{"&Yes", "Y"}, {"Yes to &All", "A"}, {"No", "2"}} {
+		if got := hotkey(tc.label, 2); got != tc.want {
+			t.Errorf("%s: %s", tc.label, got)
+		}
+	}
+}
+
+func TestUsage(t *testing.T) {
+	var out bytes.Buffer
+	if code := run(nil, strings.NewReader(""), &out, &out); code != 2 || !strings.Contains(out.String(), "usage: psrp") {
+		t.Fatalf("code %d, output %q", code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"-host", "h", "-user", "u", "-auth", "magic", "Get-Item"}, strings.NewReader("pw\n"), &out, &out); code != 1 || !strings.Contains(out.String(), `unknown -auth "magic"`) {
+		t.Fatalf("code %d, output %q", code, out.String())
+	}
+}
