@@ -26,6 +26,15 @@ const (
 	ActionSend    = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Send"
 	ActionSignal  = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Signal"
 
+	ActionDisconnect = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Disconnect"
+	ActionReconnect  = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Reconnect"
+	ActionConnect    = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Connect"
+	ActionEnumerate  = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Enumerate"
+
+	// Resource URIs for enumerating the shells and their commands.
+	shellsURI   = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell"
+	commandsURI = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/Command"
+
 	// SignalStop stops a running PowerShell pipeline.
 	SignalStop = "powershell/signal/ctrl_c"
 	// SignalTerminate ends a command on the server.
@@ -107,9 +116,9 @@ func duration(d time.Duration) string {
 	return "PT" + strconv.FormatFloat(d.Seconds(), 'f', -1, 64) + "S"
 }
 
-const envelopeNS = `xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:wsman="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd" xmlns:wsmv="http://schemas.microsoft.com/wbem/wsman/1/wsman.xsd" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"`
+const envelopeNS = `xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:wsman="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd" xmlns:wsmv="http://schemas.microsoft.com/wbem/wsman/1/wsman.xsd" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell" xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration"`
 
-func (c *Client) envelope(action, messageID string, options []Option, shellID, body string) []byte {
+func (c *Client) envelopeFor(resourceURI, action, messageID string, options []Option, shellID, body string) []byte {
 	if c.sessionID == "" {
 		c.sessionID = newUUID()
 	}
@@ -130,7 +139,7 @@ func (c *Client) envelope(action, messageID string, options []Option, shellID, b
 	b.WriteString(`<wsa:MessageID>uuid:` + messageID + `</wsa:MessageID>`)
 	b.WriteString(`<wsman:OperationTimeout>` + duration(timeout) + `</wsman:OperationTimeout>`)
 	b.WriteString(`<wsa:ReplyTo><wsa:Address s:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:Address></wsa:ReplyTo>`)
-	b.WriteString(`<wsman:ResourceURI s:mustUnderstand="true">` + esc(c.ResourceURI) + `</wsman:ResourceURI>`)
+	b.WriteString(`<wsman:ResourceURI s:mustUnderstand="true">` + esc(resourceURI) + `</wsman:ResourceURI>`)
 	b.WriteString(`<wsmv:SessionId s:mustUnderstand="false">uuid:` + c.sessionID + `</wsmv:SessionId>`)
 	b.WriteString(`<wsa:To>` + esc(c.To) + `</wsa:To>`)
 	if len(options) > 0 {
@@ -188,6 +197,15 @@ type response struct {
 		CommandResponse struct {
 			CommandID string `xml:"CommandId"`
 		} `xml:"CommandResponse"`
+		ConnectResponse struct {
+			Data string `xml:"connectResponseXml"`
+		} `xml:"ConnectResponse"`
+		EnumerateResponse struct {
+			Shells   []ShellInfo `xml:"Items>Shell"`
+			Commands []struct {
+				CommandID string `xml:"CommandId"`
+			} `xml:"Items>Command"`
+		} `xml:"EnumerateResponse"`
 		ReceiveResponse struct {
 			Streams []struct {
 				Name      string `xml:"Name,attr"`
@@ -227,11 +245,28 @@ func (r *response) fault(status int) *Fault {
 	return out
 }
 
+// ShellInfo describes a shell (runspace pool) the server keeps for the user.
+type ShellInfo struct {
+	ShellID         string `xml:"ShellId"`
+	Name            string `xml:"Name"`
+	ResourceURI     string `xml:"ResourceUri"`
+	Owner           string `xml:"Owner"`
+	ClientIP        string `xml:"ClientIP"`
+	State           string `xml:"State"`
+	ShellRunTime    string `xml:"ShellRunTime"`
+	ShellInactivity string `xml:"ShellInactivity"`
+	IdleTimeOut     string `xml:"IdleTimeOut"`
+}
+
 // invoke sends one request and returns the parsed answer; a SOAP fault
 // (HTTP 500 with a body) is returned as *Fault.
 func (c *Client) invoke(ctx context.Context, action string, options []Option, shellID, body string, retryable bool) (*response, error) {
+	return c.invokeFor(ctx, c.ResourceURI, action, options, shellID, body, retryable)
+}
+
+func (c *Client) invokeFor(ctx context.Context, resourceURI, action string, options []Option, shellID, body string, retryable bool) (*response, error) {
 	id := newUUID()
-	raw, err := c.Doer.Do(ctx, c.envelope(action, id, options, shellID, body), retryable)
+	raw, err := c.Doer.Do(ctx, c.envelopeFor(resourceURI, action, id, options, shellID, body), retryable)
 	status := 200
 	if err != nil {
 		var he *transport.HTTPError
@@ -361,4 +396,65 @@ func (c *Client) Signal(ctx context.Context, shellID, commandID, code string) er
 func (c *Client) Delete(ctx context.Context, shellID string) error {
 	_, err := c.invoke(ctx, ActionDelete, nil, shellID, "", false)
 	return err
+}
+
+// Disconnect disconnects the client from the shell; its commands keep
+// running. idleTimeout, when set, is how long the server keeps the
+// disconnected shell.
+func (c *Client) Disconnect(ctx context.Context, shellID string, idleTimeout time.Duration) error {
+	body := `<rsp:Disconnect/>`
+	if idleTimeout > 0 {
+		body = `<rsp:Disconnect><rsp:IdleTimeOut>` + duration(idleTimeout) + `</rsp:IdleTimeOut></rsp:Disconnect>`
+	}
+	_, err := c.invoke(ctx, ActionDisconnect, nil, shellID, body, false)
+	return err
+}
+
+// Reconnect reconnects the client that disconnected (same session id).
+func (c *Client) Reconnect(ctx context.Context, shellID string) error {
+	_, err := c.invoke(ctx, ActionReconnect, nil, shellID, `<rsp:Reconnect/>`, false)
+	return err
+}
+
+// ConnectShell connects a new client to a disconnected shell; data is the
+// base64 connect messages, the answer the base64 reply messages.
+func (c *Client) ConnectShell(ctx context.Context, shellID string, options []Option, data string) (string, error) {
+	body := `<rsp:Connect><connectXml xmlns="http://schemas.microsoft.com/powershell">` + data + `</connectXml></rsp:Connect>`
+	r, err := c.invoke(ctx, ActionConnect, options, shellID, body, false)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(r.Body.ConnectResponse.Data), nil
+}
+
+// ConnectCommand attaches a new client to a command of a connected shell,
+// so that Receive returns its output.
+func (c *Client) ConnectCommand(ctx context.Context, shellID, commandID string) error {
+	_, err := c.invoke(ctx, ActionConnect, nil, shellID, `<rsp:Connect CommandId="`+esc(commandID)+`"/>`, false)
+	return err
+}
+
+const enumerateBody = `<wsen:Enumerate><wsman:OptimizeEnumeration/><wsman:MaxElements>32000</wsman:MaxElements>%s</wsen:Enumerate>`
+
+// Shells lists the shells the server keeps for the user, of every plugin.
+func (c *Client) Shells(ctx context.Context) ([]ShellInfo, error) {
+	r, err := c.invokeFor(ctx, shellsURI, ActionEnumerate, nil, "", fmt.Sprintf(enumerateBody, ""), true)
+	if err != nil {
+		return nil, err
+	}
+	return r.Body.EnumerateResponse.Shells, nil
+}
+
+// Commands lists the command ids of a shell.
+func (c *Client) Commands(ctx context.Context, shellID string) ([]string, error) {
+	filter := `<wsman:Filter Dialect="http://schemas.dmtf.org/wbem/wsman/1/wsman/SelectorFilter"><wsman:SelectorSet><wsman:Selector Name="ShellId">` + esc(shellID) + `</wsman:Selector></wsman:SelectorSet></wsman:Filter>`
+	r, err := c.invokeFor(ctx, commandsURI, ActionEnumerate, nil, "", fmt.Sprintf(enumerateBody, filter), true)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, cmd := range r.Body.EnumerateResponse.Commands {
+		out = append(out, cmd.CommandID)
+	}
+	return out, nil
 }

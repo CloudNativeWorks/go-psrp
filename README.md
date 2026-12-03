@@ -68,6 +68,9 @@ res, err := pool.PowerShell().
   reach your `HostUI` implementation (`Config.HostUI`).
 - `GetCommandMetadata` lists the commands an endpoint offers, with
   their parameters and types (what `Import-PSSession` uses).
+- Disconnecting from a pool and reconnecting later, from the same
+  client or another process (`Disconnect`, `Reconnect`, `ListPools`,
+  `Connect`), with pipelines started in the background (`Start`).
 - Connections are reused, each with its own authentication context;
   several pipelines can run on one pool at the same time
   (`Config.MaxRunspaces` sets how many the server runs at once).
@@ -171,6 +174,32 @@ pipeline), changes come back through `SetRawUI`, and `ReadKey` /
 "press any key" read a key from you. The screen buffer itself
 (`GetBufferContents`) is not modelled.
 
+### Long commands: start, disconnect, come back
+
+`Start` returns at once with a `Pipeline`; read it later with `Events`
+or `Wait`. A pool can be disconnected while its pipelines keep running
+on the server, and picked up again by the same client or by another
+process (PowerShell's `Disconnect-PSSession` / `Connect-PSSession`):
+
+```go
+pl, err := pool.PowerShell().AddCommand("Update-Inventory").Start(ctx)
+err = pool.Disconnect(ctx, 4*time.Hour) // keep it on the server for 4 hours
+id, plID := pool.ID(), pl.ID()            // store these
+pool.Close(ctx)                           // only closes the connections
+
+// Later, in another process:
+pools, err := psrp.ListPools(ctx, cfg)    // pools of this user and endpoint
+pool, err = psrp.Connect(ctx, cfg, id)
+res, err := pool.Pipeline(plID).Wait(ctx)
+pool.Close(ctx)                           // now removes it from the server
+```
+
+The same client calls `Reconnect` instead. While disconnected, readers
+end with `ErrDisconnected` and new pipelines cannot start. Needs
+PowerShell 3 or later on the server; the server keeps output that is
+not read yet and pauses the command when its buffer fills (the session
+configuration's `OutputBufferingMode`).
+
 ### Running pipelines in parallel
 
 A pool is safe for concurrent use. The server runs as many pipelines at
@@ -226,8 +255,8 @@ v, ok := o.Property("Length")
 
 ## Not supported (yet)
 
-CredSSP, certificate authentication, Kerberos delegation, disconnecting
-and reconnecting runspace pools, the console screen buffer, Kerberos message
+CredSSP, certificate authentication, Kerberos delegation, the console
+screen buffer, Kerberos message
 encryption with RC4 keys (use HTTPS for RC4-only accounts), the
 PowerShell 7 SSH transport.
 

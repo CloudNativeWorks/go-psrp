@@ -26,6 +26,8 @@ import (
 // fakeServer plays a WinRM listener with a tiny PowerShell behind it, so
 // the pool and pipeline logic can be tested without Windows. It speaks
 // plain HTTP with Basic authentication.
+const fakeShellID = "11111111-2222-3333-4444-555555555555"
+
 type fakeServer struct {
 	t  *testing.T
 	mu sync.Mutex
@@ -41,7 +43,10 @@ type fakeServer struct {
 	signals  []string
 	deleted  bool
 	// perReceive caps the stream elements of one Receive answer.
-	perReceive int
+	perReceive   int
+	disconnected bool
+	newClient    bool
+	attached     map[string]bool
 }
 
 type fakeCmd struct {
@@ -63,7 +68,7 @@ type fakeCmd struct {
 }
 
 func newFakeServer(t *testing.T) (*fakeServer, Config) {
-	f := &fakeServer{t: t, cmds: map[string]*fakeCmd{}, perReceive: 3}
+	f := &fakeServer{t: t, cmds: map[string]*fakeCmd{}, perReceive: 3, attached: map[string]bool{}}
 	f.frag.MaxSize = 100000
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
@@ -75,16 +80,21 @@ func newFakeServer(t *testing.T) (*fakeServer, Config) {
 
 type fakeReq struct {
 	Header struct {
-		Action    string `xml:"Action"`
-		MessageID string `xml:"MessageID"`
-		Selectors []struct {
+		Action      string `xml:"Action"`
+		MessageID   string `xml:"MessageID"`
+		ResourceURI string `xml:"ResourceURI"`
+		Selectors   []struct {
 			Name  string `xml:"Name,attr"`
 			Value string `xml:",chardata"`
 		} `xml:"SelectorSet>Selector"`
 	} `xml:"Header"`
 	Body struct {
 		Creation string `xml:"Shell>creationXml"`
-		Command  struct {
+		Connect  struct {
+			CommandID string `xml:"CommandId,attr"`
+			Data      string `xml:"connectXml"`
+		} `xml:"Connect"`
+		Command struct {
 			ID   string `xml:"CommandId,attr"`
 			Args string `xml:"Arguments"`
 		} `xml:"CommandLine"`
@@ -129,7 +139,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "Create":
-		f.shellID = "FAKE-SHELL"
+		f.shellID = fakeShellID
 		raw, _ := base64.StdEncoding.DecodeString(req.Body.Creation)
 		msgs, err := f.poolDef.Feed(raw)
 		if err != nil || len(msgs) != 2 {
@@ -140,9 +150,14 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.queuePool(psrpmsg.SessionCapability, `<Obj RefId="0"><MS><Version N="protocolversion">2.3</Version><Version N="PSVersion">2.0</Version><Version N="SerializationVersion">1.1.0.1</Version></MS></Obj>`)
 		f.queuePool(psrpmsg.ApplicationPrivateData, `<Obj RefId="0"><MS><Obj N="ApplicationPrivateData" RefId="1"><TN RefId="0"><T>System.Management.Automation.PSPrimitiveDictionary</T><T>System.Collections.Hashtable</T><T>System.Object</T></TN><DCT><En><S N="Key">PSVersionTable</S><Obj N="Value" RefId="2"><TNRef RefId="0" /><DCT><En><S N="Key">PSVersion</S><Version N="Value">5.1.0.0</Version></En></DCT></Obj></En></DCT></Obj></MS></Obj>`)
 		f.queuePool(psrpmsg.RunspacePoolState, `<Obj RefId="0"><MS><I32 N="RunspaceState">2</I32></MS></Obj>`)
-		reply(`<rsp:Shell><rsp:ShellId>FAKE-SHELL</rsp:ShellId></rsp:Shell>`)
+		reply(`<rsp:Shell><rsp:ShellId>` + fakeShellID + `</rsp:ShellId></rsp:Shell>`)
 	case "Receive":
 		id := req.Body.Receive.Stream.ID
+		if f.disconnected || (f.newClient && id != "" && !f.attached[id]) {
+			w.WriteHeader(500)
+			fmt.Fprintf(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:f="http://schemas.microsoft.com/wbem/wsman/1/wsmanfault"><s:Header><a:RelatesTo>%s</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text xml:lang="">not connected</s:Text></s:Reason><s:Detail><f:WSManFault Code="2150858843" Machine="fake"><f:Message>The client is not connected to this command.</f:Message></f:WSManFault></s:Detail></s:Fault></s:Body></s:Envelope>`, req.Header.MessageID)
+			return
+		}
 		var queue *[][]byte
 		done := false
 		if id == "" {
@@ -219,6 +234,58 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.finish(c, `<Obj RefId="0"><MS><I32 N="PipelineState">3</I32></MS></Obj>`)
 		}
 		reply(`<rsp:SignalResponse/>`)
+	case "Disconnect":
+		f.disconnected = true
+		reply(`<rsp:DisconnectResponse/>`)
+	case "Reconnect":
+		f.disconnected = false
+		reply(`<rsp:ReconnectResponse/>`)
+	case "Connect":
+		if id := req.Body.Connect.CommandID; id != "" {
+			f.attached[id] = true
+			reply(`<rsp:ConnectResponse/>`)
+			return
+		}
+		raw, _ := base64.StdEncoding.DecodeString(req.Body.Connect.Data)
+		var def psrpmsg.Defragmenter
+		msgs, err := def.Feed(raw)
+		if err != nil || len(msgs) != 2 {
+			f.t.Errorf("fake server: connect messages: %v %d", err, len(msgs))
+		}
+		m0, _ := psrpmsg.Unmarshal(msgs[0])
+		f.rpid = m0.RPID
+		f.disconnected = false
+		f.newClient = true
+		var out []byte
+		for _, m := range []struct {
+			typ  uint32
+			data string
+		}{
+			{psrpmsg.SessionCapability, `<Obj RefId="0"><MS><Version N="protocolversion">2.3</Version><Version N="PSVersion">2.0</Version><Version N="SerializationVersion">1.1.0.1</Version></MS></Obj>`},
+			{psrpmsg.RunspacePoolInitData, `<Obj RefId="0"><MS><I32 N="MinRunspaces">1</I32><I32 N="MaxRunspaces">3</I32></MS></Obj>`},
+		} {
+			for _, fr := range f.frag.Fragment(f.message(m.typ, [16]byte{}, m.data)) {
+				out = append(out, fr...)
+			}
+		}
+		reply(`<rsp:ConnectResponse><pwsh:connectResponseXml xmlns:pwsh="http://schemas.microsoft.com/powershell">` + base64.StdEncoding.EncodeToString(out) + `</pwsh:connectResponseXml></rsp:ConnectResponse>`)
+	case "Enumerate":
+		var b strings.Builder
+		b.WriteString(`<n:EnumerateResponse xmlns:n="http://schemas.xmlsoap.org/ws/2004/09/enumeration" xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd"><w:Items>`)
+		if strings.HasSuffix(req.Header.ResourceURI, "/Command") {
+			for id := range f.cmds {
+				fmt.Fprintf(&b, `<rsp:Command><rsp:CommandId>%s</rsp:CommandId></rsp:Command>`, id)
+			}
+		} else if f.shellID != "" && !f.deleted {
+			state := "Connected"
+			if f.disconnected {
+				state = "Disconnected"
+			}
+			fmt.Fprintf(&b, `<rsp:Shell><rsp:ShellId>%s</rsp:ShellId><rsp:ResourceUri>http://schemas.microsoft.com/powershell/Microsoft.PowerShell</rsp:ResourceUri><rsp:Owner>u</rsp:Owner><rsp:State>%s</rsp:State><rsp:IdleTimeOut>PT7200.000S</rsp:IdleTimeOut><rsp:ShellInactivity>P0DT0H0M3S</rsp:ShellInactivity></rsp:Shell>`, f.shellID, state)
+			fmt.Fprintf(&b, `<rsp:Shell><rsp:ShellId>OTHER</rsp:ShellId><rsp:ResourceUri>http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd</rsp:ResourceUri></rsp:Shell>`)
+		}
+		b.WriteString(`</w:Items></n:EnumerateResponse>`)
+		reply(b.String())
 	case "Delete":
 		f.deleted = true
 		reply("")

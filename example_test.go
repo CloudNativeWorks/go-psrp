@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	psrp "github.com/CloudNativeWorks/go-psrp"
 	"github.com/CloudNativeWorks/go-psrp/clixml"
@@ -152,4 +153,37 @@ func ExampleRunspacePool_GetCommandMetadata() {
 	for _, c := range cmds {
 		fmt.Println(c.CommandType, c.Name)
 	}
+}
+
+// Start a long command, leave it running on the server and collect its
+// output later, possibly from another process.
+func ExampleRunspacePool_Disconnect() {
+	ctx := context.Background()
+	cfg := psrp.Config{Host: "server.example.com", UseTLS: true, Username: `EXAMPLE\admin`, Password: os.Getenv("ADMIN_PASSWORD")}
+	pool, err := psrp.Open(ctx, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	pl, err := pool.PowerShell().AddCommand("Start-Sleep").AddParameter("Seconds", int32(600)).Start(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := pool.Disconnect(ctx, time.Hour); err != nil {
+		log.Fatal(err)
+	}
+	poolID, pipelineID := pool.ID(), pl.ID()
+	_ = pool.Close(ctx) // the pool stays on the server
+
+	// Later:
+	again, err := psrp.Connect(ctx, cfg, poolID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer again.Close(ctx)
+	res, err := again.Pipeline(pipelineID).Wait(ctx)
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	fmt.Println(len(res.Output), "objects")
 }

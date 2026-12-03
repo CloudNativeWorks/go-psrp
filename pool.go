@@ -49,6 +49,8 @@ type RunspacePool struct {
 	pendingKey   *rsa.PrivateKey
 	keyExchanged bool
 	closed       bool
+	disconnected bool
+	newClient    bool // connected with Connect: pipelines must be attached
 
 	// ProtocolVersion is the PSRP version the server announced.
 	ProtocolVersion string
@@ -70,6 +72,19 @@ func upper(g clixml.GUID) string { return strings.ToUpper(g.String()) }
 
 // Open creates a runspace pool on the host and waits until it is open.
 func Open(ctx context.Context, cfg Config) (*RunspacePool, error) {
+	p, err := newPool(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.open(ctx); err != nil {
+		_ = p.tr.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+// newPool prepares a pool and its transport without contacting the server.
+func newPool(cfg Config) (*RunspacePool, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -103,10 +118,6 @@ func Open(ctx context.Context, cfg Config) (*RunspacePool, error) {
 		},
 	}
 	p.frag.MaxSize = fragmentSize(envelopeV20)
-	if err := p.open(ctx); err != nil {
-		_ = tr.Close()
-		return nil, err
-	}
 	return p, nil
 }
 
@@ -214,6 +225,15 @@ func (p *RunspacePool) poolMessage(m *psrpmsg.Message) (done bool, err error) {
 		case int32(poolBroken), int32(poolClosed):
 			rec := newErrorRecord(o.Object("ExceptionAsErrorRecord"))
 			return false, &PoolError{State: fmt.Sprint(st), Record: rec}
+		}
+	case psrpmsg.RunspacePoolInitData:
+		if v, ok := o.Property("MinRunspaces"); ok {
+			n, _ := v.(int32)
+			p.cfg.MinRunspaces = int(n)
+		}
+		if v, ok := o.Property("MaxRunspaces"); ok {
+			n, _ := v.(int32)
+			p.cfg.MaxRunspaces = int(n)
 		}
 	case psrpmsg.EncryptedSessionKey:
 		return false, p.acceptSessionKey(o.String("EncryptedSessionKey"))
@@ -336,7 +356,9 @@ func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
 	return errors.New("psrp: key exchange: no session key from the server")
 }
 
-// Close closes the runspace pool on the server and the connections.
+// Close closes the runspace pool on the server and the connections. A
+// disconnected pool is left on the server (only the connections close);
+// Reconnect or Connect first to close it there.
 func (p *RunspacePool) Close(ctx context.Context) error {
 	p.mu.Lock()
 	if p.closed {
@@ -344,9 +366,10 @@ func (p *RunspacePool) Close(ctx context.Context) error {
 		return nil
 	}
 	p.closed = true
+	disconnected := p.disconnected
 	p.mu.Unlock()
 	defer func() { _ = p.tr.Close() }()
-	if p.shellID == "" {
+	if p.shellID == "" || disconnected {
 		return nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)

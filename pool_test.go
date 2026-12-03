@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -400,5 +401,88 @@ func TestHostDefaultData(t *testing.T) {
 	b, err := clixml.Marshal(hi, nil)
 	if err != nil || !strings.Contains(string(b), `<S N="T">System.Management.Automation.Host.Size</S>`) {
 		t.Fatalf("%v %s", err, b)
+	}
+}
+
+// A started pipeline survives a disconnect; the same client reconnects,
+// another one connects by id, and the listing names both.
+func TestFakeDisconnectAndConnect(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, err := pool.PowerShell().AddCommand("Write-Output").AddArgument("kept").Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Disconnect(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pl.Wait(ctx); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("read while disconnected: %v", err)
+	}
+	if _, err := pool.PowerShell().AddCommand("Write-Output").Start(ctx); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("start while disconnected: %v", err)
+	}
+	pools, err := ListPools(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pools) != 1 || pools[0].ID != pool.ID() || pools[0].State != "Disconnected" ||
+		pools[0].IdleTimeout != 2*time.Hour || pools[0].Inactivity != 3*time.Second || !slices.Contains(pools[0].Pipelines, pl.ID()) {
+		t.Fatalf("pools %+v", pools)
+	}
+	if err := pool.Reconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res, err := pl.Wait(ctx)
+	if err != nil || fmt.Sprint(res.Output) != "[kept]" {
+		t.Fatalf("after reconnect: %v %v", res, err)
+	}
+
+	// Another client.
+	pl2, _ := pool.PowerShell().AddCommand("Write-Output").AddArgument("second").Start(ctx)
+	if err := pool.Disconnect(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	deleted := f.deleted
+	f.mu.Unlock()
+	if deleted {
+		t.Fatal("Close deleted a disconnected pool")
+	}
+	b, err := Connect(ctx, cfg, pools[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ProtocolVersion != "2.3" || b.cfg.MaxRunspaces != 3 {
+		t.Fatalf("connected pool %s max %d", b.ProtocolVersion, b.cfg.MaxRunspaces)
+	}
+	res, err = b.Pipeline(pl2.ID()).Wait(ctx)
+	if err != nil || fmt.Sprint(res.Output) != "[second]" {
+		t.Fatalf("new client: %v %v", res, err)
+	}
+	if err := b.Close(ctx); err != nil || !f.deleted {
+		t.Fatalf("close: %v deleted %v", err, f.deleted)
+	}
+	if _, err := Connect(ctx, cfg, "not-a-guid"); err == nil {
+		t.Fatal("bad id accepted")
+	}
+}
+
+func TestParseDuration(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"PT7200.000S": 2 * time.Hour, "P0DT0H5M12S": 5*time.Minute + 12*time.Second,
+		"P1DT2H": 26 * time.Hour, "PT0.5S": 500 * time.Millisecond, "": 0, "garbage": 0, "P1M": 0,
+	} {
+		if got := parseDuration(in); got != want {
+			t.Errorf("%q: %v, want %v", in, got, want)
+		}
 	}
 }

@@ -165,8 +165,13 @@ var ErrStopped = errors.New("psrp: pipeline stopped")
 // errors are in Result.Errors; a terminating one is returned as
 // *PipelineError together with what was produced before it.
 func (ps *PowerShell) Invoke(ctx context.Context, input ...any) (*Result, error) {
+	return collect(ps.Events(ctx, input...))
+}
+
+// collect gathers the records of a pipeline into a Result.
+func collect(events iter.Seq2[Event, error]) (*Result, error) {
 	res := &Result{}
-	for ev, err := range ps.Events(ctx, input...) {
+	for ev, err := range events {
 		if err != nil {
 			return res, err
 		}
@@ -195,78 +200,43 @@ func (ps *PowerShell) Invoke(ctx context.Context, input ...any) (*Result, error)
 // as the error. Breaking out of the loop stops the pipeline.
 func (ps *PowerShell) Events(ctx context.Context, input ...any) iter.Seq2[Event, error] {
 	return func(yield func(Event, error) bool) {
-		if err := ps.validate(); err != nil {
-			yield(Event{}, err)
-			return
-		}
-		p := ps.pool
-		if containsSecure(input) || slices.ContainsFunc(ps.cmds, func(c *command) bool {
-			return slices.ContainsFunc(c.args, func(a arg) bool { return containsSecure(a.value) })
-		}) {
-			if err := p.ExchangeKeys(ctx); err != nil {
-				yield(Event{}, err)
-				return
-			}
-		}
-		pid := newGUID()
-		cmdID, err := ps.start(ctx, pid, input)
+		pl, err := ps.Start(ctx, input...)
 		if err != nil {
 			yield(Event{}, err)
 			return
 		}
-		finished := false
-		defer func() {
-			if !finished {
-				ps.stop(context.WithoutCancel(ctx), cmdID)
-			}
-		}()
-		var defrag psrpmsg.Defragmenter
-		for {
-			msgs, done, err := p.receive(ctx, cmdID, &defrag)
-			if err != nil {
-				if ctx.Err() != nil {
-					err = fmt.Errorf("psrp: %w", context.Cause(ctx))
-				}
-				yield(Event{}, err)
-				return
-			}
-			for _, m := range msgs {
-				if m.Type == psrpmsg.PipelineHostCall || m.Type == psrpmsg.RunspacePoolHostCall {
-					hostCmd := cmdID
-					if m.Type == psrpmsg.RunspacePoolHostCall {
-						hostCmd = ""
-					}
-					if err := p.hostCall(ctx, m, hostCmd); err != nil {
-						yield(Event{}, err)
-						return
-					}
-					continue
-				}
-				ev, state, err := ps.decode(m)
-				if err != nil {
-					yield(Event{}, err)
-					return
-				}
-				if state != nil {
-					finished = true
-					if !done {
-						ps.terminate(context.WithoutCancel(ctx), cmdID)
-					}
-					if *state != nil {
-						yield(Event{}, *state)
-					}
-					return
-				}
-				if ev != nil && !yield(*ev, nil) {
-					return
-				}
-			}
-			if done {
-				finished = true
+		for ev, err := range pl.Events(ctx) {
+			if !yield(ev, err) {
 				return
 			}
 		}
 	}
+}
+
+// Start starts the pipeline and returns without waiting for it; read
+// its records with the Pipeline's Events or Wait. A started pipeline
+// keeps running when the pool is disconnected.
+func (ps *PowerShell) Start(ctx context.Context, input ...any) (*Pipeline, error) {
+	if err := ps.validate(); err != nil {
+		return nil, err
+	}
+	p := ps.pool
+	if p.isDisconnected() {
+		return nil, ErrDisconnected
+	}
+	if containsSecure(input) || slices.ContainsFunc(ps.cmds, func(c *command) bool {
+		return slices.ContainsFunc(c.args, func(a arg) bool { return containsSecure(a.value) })
+	}) {
+		if err := p.ExchangeKeys(ctx); err != nil {
+			return nil, err
+		}
+	}
+	pid := newGUID()
+	cmdID, err := ps.start(ctx, pid, input)
+	if err != nil {
+		return nil, err
+	}
+	return &Pipeline{pool: p, cmdID: cmdID}, nil
 }
 
 func (ps *PowerShell) validate() error {
@@ -317,7 +287,7 @@ func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (
 	}
 	for _, b := range rest {
 		if err := p.send(ctx, cmdID, "stdin", b); err != nil {
-			ps.stop(context.WithoutCancel(ctx), cmdID)
+			_ = p.signal(context.WithoutCancel(ctx), cmdID, wsman.SignalStop)
 			return "", fmt.Errorf("psrp: send pipeline input: %w", err)
 		}
 	}
@@ -340,28 +310,20 @@ func packFragments(frags [][]byte, max int) [][]byte {
 	return out
 }
 
-// stop asks the server to stop the pipeline (best effort).
-func (ps *PowerShell) stop(ctx context.Context, cmdID string) {
+// signal sends a signal to a command (best effort).
+func (p *RunspacePool) signal(ctx context.Context, cmdID, code string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err := ps.pool.ws.Signal(ctx, ps.pool.shellID, cmdID, wsman.SignalStop); err != nil {
-		ps.pool.log.Debug("stop signal failed", "err", err)
+	err := p.ws.Signal(ctx, p.shellID, cmdID, code)
+	if err != nil {
+		p.log.Debug("signal failed", "code", code, "err", err)
 	}
-}
-
-// terminate ends a WSMan command whose pipeline already finished.
-func (ps *PowerShell) terminate(ctx context.Context, cmdID string) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if err := ps.pool.ws.Signal(ctx, ps.pool.shellID, cmdID, wsman.SignalTerminate); err != nil {
-		ps.pool.log.Debug("terminate signal failed", "err", err)
-	}
+	return err
 }
 
 // decode turns a pipeline message into an Event; state is non-nil when
 // the pipeline reached a final state (pointing to nil on success).
-func (ps *PowerShell) decode(m *psrpmsg.Message) (*Event, *error, error) {
-	p := ps.pool
+func (p *RunspacePool) decode(m *psrpmsg.Message) (*Event, *error, error) {
 	v, err := p.unmarshal(m.Data)
 	if err != nil {
 		return nil, nil, err

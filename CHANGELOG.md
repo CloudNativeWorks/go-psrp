@@ -6,6 +6,13 @@ may change the API.
 
 ## Unreleased
 
+- `PowerShell.Start` starts a pipeline without waiting and returns a
+  `Pipeline` (`Events`, `Wait`, `Stop`, `ID`).
+- `RunspacePool.Disconnect` / `Reconnect`, `ListPools` and `Connect`:
+  leave a pool and its running pipelines on the server and pick them up
+  again from the same or another client. `Close` on a disconnected pool
+  leaves it on the server.
+
 - `HostRawUI`: a host can also be the console (`$Host.UI.RawUI`):
   colors, cursor, window size and title, `ReadKey`. The `psrp` tool
   uses the terminal for it.
