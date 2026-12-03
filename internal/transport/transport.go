@@ -65,6 +65,12 @@ type Config struct {
 	Logger      *slog.Logger
 	// Dial replaces net.Dialer (tests, proxies).
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Proxy returns the HTTP(S) proxy for the endpoint, nil for none; the
+	// connection is tunnelled with CONNECT.
+	Proxy func(*url.URL) (*url.URL, error)
+	// ConnectRetries is how many times a failed TCP connect is tried again
+	// (0.5 s, 1 s, 2 s ... up to 10 s apart); nothing was sent then.
+	ConnectRetries int
 }
 
 // Transport sends messages to one WSMan endpoint.
@@ -303,13 +309,24 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 			port = "5986"
 		}
 	}
-	dctx, cancel := context.WithTimeout(ctx, t.cfg.DialTimeout)
+	dctx, cancel := context.WithTimeout(ctx, t.cfg.DialTimeout*time.Duration(1+t.cfg.ConnectRetries))
 	defer cancel()
-	dial := t.cfg.Dial
-	if dial == nil {
-		dial = (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext
+	addr := net.JoinHostPort(host, port)
+	var proxy *url.URL
+	if t.cfg.Proxy != nil {
+		p, err := t.cfg.Proxy(t.cfg.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("wsman: proxy: %w", err)
+		}
+		proxy = p
 	}
-	conn, err := dial(dctx, "tcp", net.JoinHostPort(host, port))
+	var conn net.Conn
+	var err error
+	if proxy != nil {
+		conn, err = t.connectVia(dctx, proxy, addr)
+	} else {
+		conn, err = t.rawDial(dctx, addr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("wsman: connect %s: %w", t.cfg.Endpoint.Host, err)
 	}

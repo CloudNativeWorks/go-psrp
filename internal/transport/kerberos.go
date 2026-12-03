@@ -14,10 +14,12 @@ import (
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
+	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/crypto"
 	"github.com/jcmturner/gokrb5/v8/iana/chksumtype"
 	"github.com/jcmturner/gokrb5/v8/iana/flags"
 	"github.com/jcmturner/gokrb5/v8/iana/keyusage"
+	"github.com/jcmturner/gokrb5/v8/keytab"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"github.com/jcmturner/gokrb5/v8/types"
 )
@@ -33,6 +35,11 @@ type Kerberos struct {
 	KDCs []string
 	// SPN overrides "HTTP/<host>".
 	SPN string
+	// Keytab, when set, holds the user's keys instead of Password.
+	Keytab *keytab.Keytab
+	// CCache, when set, is a credential cache with a ticket-granting
+	// ticket (kinit); User and Realm then come from it.
+	CCache *credentials.CCache
 
 	cl     *client.Client
 	clLock sync.Mutex
@@ -79,11 +86,28 @@ func (k *Kerberos) client() (*client.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Without AssumePreAuthentication gokrb5 reads the account's salt from
-	// the KDC first; assuming it breaks against AD (KDC_ERR_PREAUTH_FAILED).
-	cl := client.NewWithPassword(k.User, strings.ToUpper(k.Realm), k.Password, cfg, client.DisablePAFXFAST(true))
-	if err := krbSafe(cl.Login); err != nil {
-		return nil, fmt.Errorf("kerberos: login: %w", err)
+	var cl *client.Client
+	switch {
+	case k.CCache != nil:
+		// The ticket-granting ticket is in the cache: no login.
+		if err := krbSafe(func() (err error) {
+			cl, err = client.NewFromCCache(k.CCache, cfg, client.DisablePAFXFAST(true))
+			return err
+		}); err != nil {
+			return nil, fmt.Errorf("kerberos: credential cache: %w", err)
+		}
+	case k.Keytab != nil:
+		cl = client.NewWithKeytab(k.User, strings.ToUpper(k.Realm), k.Keytab, cfg, client.DisablePAFXFAST(true))
+	default:
+		// Without AssumePreAuthentication gokrb5 reads the account's salt
+		// from the KDC first; assuming it breaks against AD
+		// (KDC_ERR_PREAUTH_FAILED).
+		cl = client.NewWithPassword(k.User, strings.ToUpper(k.Realm), k.Password, cfg, client.DisablePAFXFAST(true))
+	}
+	if k.CCache == nil {
+		if err := krbSafe(cl.Login); err != nil {
+			return nil, fmt.Errorf("kerberos: login: %w", err)
+		}
 	}
 	k.cl = cl
 	return cl, nil

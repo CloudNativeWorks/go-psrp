@@ -31,6 +31,13 @@ may change the API.
 - `Config.ApartmentState` (STA asks for threads of the pool's own),
   `ThreadOptions`, `ApplicationArguments`, `Locale`, `DataLocale`.
 - `clixml.PSCredential`.
+- Kerberos without a password: `KerberosConfig.KeytabFile`,
+  `CCacheFile`, and the default credential cache (`$KRB5CCNAME`,
+  `/tmp/krb5cc_<uid>`). Checked with a cache made by MIT `kinit`.
+- `Config.Proxy` (CONNECT tunnel through an HTTP or HTTPS proxy, Basic
+  proxy authentication), `ProxyFromEnvironment`, `ProxyURL`.
+- `Config.ConnectRetries` retries a failed connect.
+- `psrp` tool: `-keytab`, `-ccache`, `-proxy`, `-locale`.
 - `CopyFile` and `FetchFile`: file transfer in 1 MiB pieces checked with
   SHA-256; a copy only replaces the target once it arrived whole.
 

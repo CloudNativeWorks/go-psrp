@@ -23,6 +23,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -36,6 +37,7 @@ import (
 type options struct {
 	host, user, auth, endpoint, realm, kdc, caFile, script string
 	certFile, keyFile                                      string
+	keytab, ccache, proxy, locale                          string
 	port                                                   int
 	tls, insecure, list, asJSON, noHost                    bool
 	timeout                                                time.Duration
@@ -66,6 +68,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.keyFile, "key", "", "its private key PEM file (-auth certificate)")
 	fs.StringVar(&o.realm, "realm", "", "Kerberos realm (default from -user)")
 	fs.StringVar(&o.kdc, "kdc", "", "Kerberos KDC host[:port] (default from DNS)")
+	fs.StringVar(&o.keytab, "keytab", "", "Kerberos keytab file instead of a password")
+	fs.StringVar(&o.ccache, "ccache", "", "Kerberos credential cache (kinit) instead of a password")
+	fs.StringVar(&o.proxy, "proxy", "", `HTTP(S) proxy URL, or "env" for HTTPS_PROXY/HTTP_PROXY/NO_PROXY`)
+	fs.StringVar(&o.locale, "locale", "", "server message language and formats, e.g. tr-TR (default en-US)")
 	fs.StringVar(&o.endpoint, "endpoint", "", "session configuration, e.g. a JEA endpoint")
 	fs.StringVar(&o.script, "c", "", "run this script (not on JEA endpoints)")
 	fs.BoolVar(&o.list, "commands", false, "list the commands the endpoint offers (optional name pattern as argument)")
@@ -205,6 +211,7 @@ func config(o options, stdin io.Reader, stderr io.Writer) (psrp.Config, error) {
 		if o.kdc != "" {
 			cfg.Kerberos.KDCs = []string{o.kdc}
 		}
+		cfg.Kerberos.KeytabFile, cfg.Kerberos.CCacheFile = o.keytab, o.ccache
 	case "basic":
 		cfg.Auth = psrp.AuthBasic
 	case "credssp":
@@ -238,8 +245,23 @@ func config(o options, stdin io.Reader, stderr io.Writer) (psrp.Config, error) {
 		}
 		cfg.TLSConfig = tc
 	}
+	cfg.Locale = o.locale
+	switch o.proxy {
+	case "":
+	case "env":
+		cfg.Proxy = psrp.ProxyFromEnvironment
+	default:
+		u, err := url.Parse(o.proxy)
+		if err != nil || u.Host == "" {
+			return cfg, fmt.Errorf("-proxy %q is not a URL", o.proxy)
+		}
+		cfg.Proxy = psrp.ProxyURL(u)
+	}
 	if cfg.Auth == psrp.AuthCertificate {
 		return cfg, nil
+	}
+	if cfg.Auth == psrp.AuthKerberos && (o.keytab != "" || o.ccache != "") {
+		return cfg, nil // no password
 	}
 	if cfg.Username == "" {
 		return cfg, errors.New("-user (or PSRP_USER) is required")

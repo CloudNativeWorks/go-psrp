@@ -128,3 +128,19 @@ func TestPrintCyclicOutput(t *testing.T) {
 	l, _ := clixml.Unmarshal([]byte(`<Obj RefId="0"><LST><S>a</S><Ref RefId="0" /></LST></Obj>`), nil)
 	_ = short(l)
 }
+
+func TestConfigProxyAndKeytab(t *testing.T) {
+	cfg, err := config(options{host: "h", user: "u@CORP.EXAMPLE", auth: "kerberos", keytab: "/k.keytab", proxy: "http://proxy:3128", locale: "tr-TR"}, strings.NewReader(""), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Password != "" || cfg.Kerberos.KeytabFile != "/k.keytab" || cfg.Locale != "tr-TR" || cfg.Proxy == nil {
+		t.Fatalf("%+v", cfg)
+	}
+	if p, _ := cfg.Proxy(nil); p.Host != "proxy:3128" {
+		t.Fatalf("%v", p)
+	}
+	if _, err := config(options{host: "h", user: "u", proxy: "::bad"}, strings.NewReader("pw\n"), io.Discard); err == nil {
+		t.Fatal("bad proxy URL accepted")
+	}
+}

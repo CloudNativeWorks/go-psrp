@@ -35,6 +35,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpproxy"
+
 	"github.com/CloudNativeWorks/go-psrp/internal/transport"
 	"github.com/CloudNativeWorks/go-psrp/internal/wsman"
 )
@@ -138,8 +140,17 @@ type Config struct {
 	MaxConnections int
 	// DialTimeout bounds TCP connect plus TLS handshake (default 30 s).
 	DialTimeout time.Duration
-	// Dial replaces the network dialer (proxies, tests).
+	// Dial replaces the network dialer (tests, other kinds of proxies).
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Proxy returns the HTTP(S) proxy to reach the endpoint through, nil
+	// for a direct connection: ProxyFromEnvironment follows HTTPS_PROXY,
+	// HTTP_PROXY and NO_PROXY, ProxyURL always uses one proxy. The
+	// connection is tunnelled with CONNECT (user:password in the proxy
+	// URL is sent as Basic authentication).
+	Proxy func(*url.URL) (*url.URL, error)
+	// ConnectRetries is how many times a failed connect is tried again,
+	// with growing waits (0.5 s up to 10 s); nothing was sent then.
+	ConnectRetries int
 
 	// MinRunspaces and MaxRunspaces size the runspace pool on the server
 	// (default 1 and 1). With MaxRunspaces n, n pipelines run at the same
@@ -197,6 +208,14 @@ type KerberosConfig struct {
 	KDCs []string
 	// SPN overrides the service principal (default "HTTP/<Host>").
 	SPN string
+	// KeytabFile logs in with the keys in a keytab instead of a password
+	// (service accounts); Username names the principal.
+	KeytabFile string
+	// CCacheFile uses the ticket-granting ticket in a credential cache
+	// (from kinit); the user and realm come from the cache. With no
+	// password, keytab or cache given, $KRB5CCNAME (a FILE: cache) or
+	// /tmp/krb5cc_<uid> is used, as MIT Kerberos does.
+	CCacheFile string
 }
 
 // CredSSPConfig configures AuthCredSSP.
@@ -252,6 +271,9 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 		DialTimeout: c.DialTimeout,
 		MaxConns:    c.MaxConnections,
 		Logger:      c.Logger,
+		Proxy:       c.Proxy,
+
+		ConnectRetries: c.ConnectRetries,
 	}
 	if c.Dial != nil {
 		tc.Dial = func(ctx context.Context, n, a string) (net.Conn, error) { return c.Dial(ctx, n, a) }
@@ -270,6 +292,9 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 	case AuthCertificate:
 		tc.Certificate = true
 	case AuthCredSSP:
+		if c.Password == "" {
+			return nil, nil, errors.New("psrp: CredSSP hands the password to the server; it needs Config.Password")
+		}
 		cs := &transport.CredSSP{User: c.Username, Password: c.Password}
 		if c.CredSSP.Kerberos {
 			k, err := newKerberos(c)
@@ -287,6 +312,17 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 		return nil, nil, err
 	}
 	return tr, u, nil
+}
+
+// ProxyFromEnvironment picks the proxy from HTTPS_PROXY / HTTP_PROXY
+// (by the endpoint's scheme) and NO_PROXY, like net/http.
+func ProxyFromEnvironment(u *url.URL) (*url.URL, error) {
+	return httpproxy.FromEnvironment().ProxyFunc()(u)
+}
+
+// ProxyURL returns a Proxy function that always uses proxy.
+func ProxyURL(proxy *url.URL) func(*url.URL) (*url.URL, error) {
+	return func(*url.URL) (*url.URL, error) { return proxy, nil }
 }
 
 // Fault is a WS-Management fault returned by the server, with the WinRM

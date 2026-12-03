@@ -135,6 +135,24 @@ pool, err := psrp.Open(ctx, psrp.Config{
 })
 ```
 
+Without a password, Kerberos uses a keytab (`KerberosConfig.KeytabFile`,
+for service accounts) or the ticket in a credential cache from `kinit`
+(`KerberosConfig.CCacheFile`; with neither set, `$KRB5CCNAME` or
+`/tmp/krb5cc_<uid>`, as MIT Kerberos does).
+
+### Proxies
+
+`Config.Proxy` reaches the host through an HTTP(S) proxy with a CONNECT
+tunnel, so NTLM and Kerberos work as on a direct connection:
+
+```go
+cfg.Proxy = psrp.ProxyFromEnvironment // HTTPS_PROXY / HTTP_PROXY / NO_PROXY
+cfg.Proxy = psrp.ProxyURL(&url.URL{Scheme: "http", Host: "proxy:3128", User: url.UserPassword("u", "p")})
+```
+
+`Config.ConnectRetries` tries a failed connect again a few times with
+growing waits; nothing was sent then, so it is always safe.
+
 ### Reaching other machines from the command (CredSSP)
 
 With NTLM or Kerberos the command cannot use your credentials to reach
@@ -428,7 +446,8 @@ Live tests run against a real host when these are set:
 | Variable | Meaning |
 |---|---|
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM tests over HTTP and HTTPS |
-| `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests |
+| `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests (password and keytab) |
+| `GOPSRP_KRB_CCACHE` | Kerberos with a credential cache made by `kinit` |
 | `GOPSRP_CREDSSP_SHARE` | CredSSP tests: a UNC path on another machine (needs CredSSP allowed on the server); with the Kerberos variables also CredSSP with Kerberos inside |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate test (certificate mapped to that local account) |
 | `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |

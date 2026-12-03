@@ -5,9 +5,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
+	"github.com/jcmturner/gokrb5/v8/keytab"
 )
 
 // TestLiveCertificate needs a client certificate mapped to a local
@@ -162,4 +166,71 @@ func TestLiveCredSSPKerberos(t *testing.T) {
 			t.Logf("refused: %v", err)
 		}
 	})
+}
+
+// TestLiveKerberosKeytab logs in with a keytab made from the password
+// (one login: a wrong key would count as a failed logon).
+func TestLiveKerberosKeytab(t *testing.T) {
+	base := liveConfig(t)
+	host, realm := os.Getenv("GOPSRP_KRB_HOST"), os.Getenv("GOPSRP_KRB_REALM")
+	if host == "" || realm == "" {
+		t.Skip("GOPSRP_KRB_HOST/GOPSRP_KRB_REALM not set")
+	}
+	user := base.Username[strings.IndexByte(base.Username, '\\')+1:]
+	// The keytab's key version must be the account's; several versions,
+	// as keytabs kept across password changes have, cover it.
+	kt := keytab.New()
+	for kvno := range uint8(10) {
+		if err := kt.AddEntry(user, strings.ToUpper(realm), base.Password, time.Now(), kvno+1, etypeID.AES256_CTS_HMAC_SHA1_96); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := kt.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "user.keytab")
+	if err := os.WriteFile(file, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := base
+	cfg.Host, cfg.Auth, cfg.Username, cfg.Password = host, AuthKerberos, user+"@"+realm, ""
+	cfg.Kerberos.KeytabFile = file
+	if kdc := os.Getenv("GOPSRP_KRB_KDC"); kdc != "" {
+		cfg.Kerberos.KDCs = []string{kdc}
+	}
+	liveWhoami(t, cfg)
+}
+
+// TestLiveKerberosCCache uses a credential cache made by MIT kinit
+// (GOPSRP_KRB_CCACHE).
+func TestLiveKerberosCCache(t *testing.T) {
+	base := liveConfig(t)
+	host, cache := os.Getenv("GOPSRP_KRB_HOST"), os.Getenv("GOPSRP_KRB_CCACHE")
+	if host == "" || cache == "" {
+		t.Skip("GOPSRP_KRB_HOST/GOPSRP_KRB_CCACHE not set")
+	}
+	cfg := base
+	cfg.Host, cfg.Auth, cfg.Username, cfg.Password = host, AuthKerberos, "", ""
+	if kdc := os.Getenv("GOPSRP_KRB_KDC"); kdc != "" {
+		cfg.Kerberos.KDCs = []string{kdc}
+	}
+	t.Setenv("KRB5CCNAME", "FILE:"+cache) // the default cache, as kinit leaves it
+	liveWhoami(t, cfg)
+}
+
+func liveWhoami(t *testing.T, cfg Config) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(ctx)
+	res, err := pool.PowerShell().AddScript(`whoami`).Invoke(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("signed in as %v", res.Output[0])
 }
