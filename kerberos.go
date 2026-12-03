@@ -9,7 +9,7 @@ import (
 
 // newKerberos splits the user name: "user@REALM" carries its realm,
 // "DOMAIN\user" and "user" take Kerberos.Realm.
-func newKerberos(c *Config) (transport.Authenticator, error) {
+func newKerberos(c *Config) (*transport.Kerberos, error) {
 	user, realm := c.Username, c.Kerberos.Realm
 	if i := strings.LastIndexByte(user, '@'); i >= 0 {
 		user, realm = user[:i], user[i+1:]

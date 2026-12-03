@@ -61,7 +61,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&o.insecure, "insecure", false, "do not verify the server certificate")
 	fs.StringVar(&o.caFile, "ca", "", "PEM file with the CA that issued the server certificate")
 	fs.StringVar(&o.user, "user", os.Getenv("PSRP_USER"), `user: "DOMAIN\user", "user@REALM" or a local user (default $PSRP_USER)`)
-	fs.StringVar(&o.auth, "auth", "ntlm", "ntlm, kerberos, basic, credssp or certificate")
+	fs.StringVar(&o.auth, "auth", "ntlm", "ntlm, kerberos, basic, credssp, credssp-kerberos or certificate")
 	fs.StringVar(&o.certFile, "cert", "", "client certificate PEM file (-auth certificate)")
 	fs.StringVar(&o.keyFile, "key", "", "its private key PEM file (-auth certificate)")
 	fs.StringVar(&o.realm, "realm", "", "Kerberos realm (default from -user)")
@@ -196,8 +196,11 @@ func config(o options, stdin io.Reader, stderr io.Writer) (psrp.Config, error) {
 	switch strings.ToLower(o.auth) {
 	case "ntlm", "":
 		cfg.Auth = psrp.AuthNTLM
-	case "kerberos":
+	case "kerberos", "credssp-kerberos":
 		cfg.Auth = psrp.AuthKerberos
+		if strings.EqualFold(o.auth, "credssp-kerberos") {
+			cfg.Auth, cfg.CredSSP.Kerberos = psrp.AuthCredSSP, true
+		}
 		cfg.Kerberos.Realm = o.realm
 		if o.kdc != "" {
 			cfg.Kerberos.KDCs = []string{o.kdc}

@@ -31,9 +31,28 @@ type Client struct {
 	User, Password string
 	// TLS configures the inner TLS session. The server certificate is not
 	// verified by default: CredSSP binds the server's public key to the
-	// NTLM authentication instead, so a man in the middle without the
+	// inner authentication instead, so a man in the middle without the
 	// password cannot complete it.
 	TLS *tls.Config
+	// Mechanism authenticates inside the TLS session; nil means NTLM with
+	// User and Password.
+	Mechanism Mechanism
+}
+
+// Mechanism is the authentication inside the TLS session (MS-CSSP calls
+// it the SPNEGO exchange): its tokens travel in negoTokens, and once it
+// is established Wrap and Unwrap protect the public key binding and the
+// delegated credentials.
+type Mechanism interface {
+	// Step consumes the server's token (nil at first) and returns the
+	// next one, nil when there is nothing more to send.
+	Step(in []byte) ([]byte, error)
+	// Done reports whether the context is established.
+	Done() bool
+	// Wrap is GSS_Wrap with confidentiality: one token.
+	Wrap(msg []byte) ([]byte, error)
+	// Unwrap reverses the server's GSS_Wrap.
+	Unwrap(token []byte) ([]byte, error)
 }
 
 // Handshake is one CredSSP authentication; after it, Wrap and Unwrap
@@ -44,8 +63,7 @@ type Handshake struct {
 	tls   *tls.Conn
 	state int
 
-	ntlm    *ntlm.Client
-	sess    *ntlm.Session
+	mech    Mechanism
 	nonce   []byte
 	pubKey  []byte
 	srvVer  int64
@@ -57,7 +75,7 @@ type Handshake struct {
 const (
 	stTLS = iota
 	stNegotiate
-	stAuthenticate
+	stExchange
 	stPubKey
 	stDone
 )
@@ -82,9 +100,12 @@ func (c *Client) Start() *Handshake {
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 		}
 	}
+	mech := c.Mechanism
+	if mech == nil {
+		mech = &ntlmMechanism{c: &ntlm.Client{User: c.User, Password: c.Password}}
+	}
 	conn := newMemConn()
-	return &Handshake{c: c, conn: conn, tls: tls.Client(conn, cfg),
-		ntlm: &ntlm.Client{User: c.User, Password: c.Password}}
+	return &Handshake{c: c, conn: conn, tls: tls.Client(conn, cfg), mech: mech}
 }
 
 // Done reports whether the credentials were delivered.
@@ -100,28 +121,45 @@ func (h *Handshake) Step(in []byte) ([]byte, error) {
 		if len(in) > 0 {
 			h.conn.feed(in) // session tickets after the handshake
 		}
-		h.state = stAuthenticate
-		return h.send(&tsRequest{Version: version, NegoTokens: [][]byte{h.ntlm.Negotiate()}})
-	case stAuthenticate:
+		tok, err := h.mech.Step(nil)
+		if err != nil {
+			return nil, err
+		}
+		h.state = stExchange
+		return h.send(&tsRequest{Version: version, NegoTokens: [][]byte{tok}})
+	case stExchange:
 		r, err := h.receive(in)
 		if err != nil {
 			return nil, err
 		}
-		if len(r.NegoTokens) == 0 {
-			return nil, errors.New("credssp: no NTLM challenge from the server")
+		if h.srvVer == 0 {
+			h.srvVer = min(r.Version, version)
+			if h.srvVer < 2 {
+				return nil, fmt.Errorf("credssp: the server speaks version %d", r.Version)
+			}
 		}
-		auth, sess, err := h.ntlm.Authenticate(r.NegoTokens[0])
+		if len(r.NegoTokens) == 0 {
+			return nil, errors.New("credssp: the server sent no authentication token")
+		}
+		out, err := h.mech.Step(r.NegoTokens[0])
 		if err != nil {
 			return nil, err
 		}
-		h.sess, h.srvVer = sess, min(r.Version, version)
-		if h.srvVer < 2 {
-			return nil, fmt.Errorf("credssp: the server speaks version %d", r.Version)
+		if !h.mech.Done() {
+			if out == nil {
+				return nil, errors.New("credssp: the authentication stopped before it was established")
+			}
+			return h.send(&tsRequest{Version: version, NegoTokens: [][]byte{out}})
 		}
+		// Established: the last token (if any) goes with the public key
+		// binding.
 		if err := h.serverPublicKey(); err != nil {
 			return nil, err
 		}
-		req := &tsRequest{Version: version, NegoTokens: [][]byte{auth}}
+		req := &tsRequest{Version: version}
+		if out != nil {
+			req.NegoTokens = [][]byte{out}
+		}
 		if h.srvVer >= 5 {
 			h.nonce = make([]byte, 32)
 			if _, err := rand.Read(h.nonce); err != nil {
@@ -129,7 +167,9 @@ func (h *Handshake) Step(in []byte) ([]byte, error) {
 			}
 			req.ClientNonce = h.nonce
 		}
-		req.PubKeyAuth = h.seal(pubKeyAuth(h.pubKey, true, h.nonce))
+		if req.PubKeyAuth, err = h.mech.Wrap(pubKeyAuth(h.pubKey, true, h.nonce)); err != nil {
+			return nil, err
+		}
 		h.state = stPubKey
 		return h.send(req)
 	case stPubKey:
@@ -137,10 +177,10 @@ func (h *Handshake) Step(in []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(r.PubKeyAuth) < 16 {
+		if len(r.PubKeyAuth) == 0 {
 			return nil, errors.New("credssp: the server did not answer the public key")
 		}
-		got, err := h.sess.Unseal(r.PubKeyAuth[:16], r.PubKeyAuth[16:])
+		got, err := h.mech.Unwrap(r.PubKeyAuth)
 		if err != nil {
 			return nil, fmt.Errorf("credssp: server public key answer: %w", err)
 		}
@@ -152,8 +192,12 @@ func (h *Handshake) Step(in []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		sealed, err := h.mech.Wrap(creds)
+		if err != nil {
+			return nil, err
+		}
 		h.state = stDone
-		return h.send(&tsRequest{Version: version, AuthInfo: h.seal(creds)})
+		return h.send(&tsRequest{Version: version, AuthInfo: sealed})
 	default:
 		if len(in) > 0 {
 			if r, err := h.receive(in); err == nil && r.ErrorCode != 0 {
@@ -215,12 +259,6 @@ func (h *Handshake) receive(in []byte) (*tsRequest, error) {
 		return nil, ntStatusError(r.ErrorCode)
 	}
 	return r, nil
-}
-
-// seal is the NTLM GSS_Wrap token: signature, then the sealed data.
-func (h *Handshake) seal(b []byte) []byte {
-	sig, sealed := h.sess.Seal(b)
-	return append(append([]byte{}, sig...), sealed...)
 }
 
 // serverPublicKey reads SubjectPublicKey (the BIT STRING content of the

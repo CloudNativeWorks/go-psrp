@@ -57,8 +57,9 @@ const (
 	// (WSMan:\localhost\ClientCertificate). Username and Password are
 	// not used.
 	AuthCertificate
-	// AuthCredSSP authenticates with CredSSP (NTLM inside TLS) and hands
-	// the password to the server, so that commands can use it to reach
+	// AuthCredSSP authenticates with CredSSP (NTLM, or Kerberos with
+	// Config.CredSSP.Kerberos, inside TLS) and hands the password to the
+	// server, so that commands can use it to reach
 	// other machines (the "second hop"). The server must allow it
 	// (Enable-WSManCredSSP -Role Server); only use it with servers you
 	// trust with the password.
@@ -110,8 +111,11 @@ type Config struct {
 	Auth     AuthMethod
 	Username string // "DOMAIN\user", "user@REALM" or a local "user"
 	Password string
-	// Kerberos holds the Kerberos settings for AuthKerberos.
+	// Kerberos holds the Kerberos settings for AuthKerberos, and for
+	// AuthCredSSP with CredSSP.Kerberos.
 	Kerberos KerberosConfig
+	// CredSSP holds the settings for AuthCredSSP.
+	CredSSP CredSSPConfig
 
 	Encryption Encryption
 
@@ -155,6 +159,15 @@ type KerberosConfig struct {
 	KDCs []string
 	// SPN overrides the service principal (default "HTTP/<Host>").
 	SPN string
+}
+
+// CredSSPConfig configures AuthCredSSP.
+type CredSSPConfig struct {
+	// Kerberos authenticates inside CredSSP with Kerberos (using
+	// Config.Kerberos) instead of NTLM. Use it where the domain refuses
+	// NTLM; the host must then be named by its DNS name, as for
+	// AuthKerberos.
+	Kerberos bool
 }
 
 func (c *Config) endpoint() (*url.URL, error) {
@@ -219,7 +232,15 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 	case AuthCertificate:
 		tc.Certificate = true
 	case AuthCredSSP:
-		tc.Auth = &transport.CredSSP{User: c.Username, Password: c.Password}
+		cs := &transport.CredSSP{User: c.Username, Password: c.Password}
+		if c.CredSSP.Kerberos {
+			k, err := newKerberos(c)
+			if err != nil {
+				return nil, nil, err
+			}
+			cs.Kerberos = k
+		}
+		tc.Auth = cs
 	default:
 		return nil, nil, fmt.Errorf("psrp: unknown auth method %v", c.Auth)
 	}

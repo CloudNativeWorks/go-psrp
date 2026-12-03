@@ -4,6 +4,15 @@ All notable changes are listed here. The project follows
 [semantic versioning](https://semver.org); before 1.0 minor versions
 may change the API.
 
+## Unreleased
+
+- `CredSSPConfig.Kerberos`: CredSSP with Kerberos inside its TLS session
+  instead of NTLM, for domains that refuse NTLM (`psrp -auth
+  credssp-kerberos`). Checked against Windows Server 2022: the server
+  logs a Kerberos logon and the delegated password reaches a file share.
+- README: how to reach other machines with resource-based constrained
+  delegation, without handing over the password.
+
 ## v0.2.0 — 2026-12-03
 
 - `AuthCredSSP`: CredSSP (NTLM inside TLS, the server's TLS key bound

@@ -54,7 +54,7 @@ res, err := pool.PowerShell().
   | NTLMv2 (MIC, channel binding) | message encryption | TLS (+ optional message encryption) |
   | Kerberos (mutual auth, channel binding) | RFC 4121 message encryption | TLS (+ optional message encryption) |
   | Basic | only with `EncryptNever` and `AllowUnencrypted` | TLS |
-  | CredSSP (delegates the password) | CredSSP TLS message encryption | TLS |
+  | CredSSP with NTLM or Kerberos inside (delegates the password) | CredSSP TLS message encryption | TLS |
   | Client certificate | — | TLS |
 
   Kerberos needs no `krb5.conf`: the configuration is built in memory and
@@ -137,6 +137,38 @@ pool, err := psrp.Open(ctx, psrp.Config{
 ```
 
 Over HTTP the messages are encrypted with the CredSSP TLS session.
+
+CredSSP authenticates with NTLM inside its TLS session. Where the domain
+refuses NTLM, use Kerberos inside instead; the host must then be named
+by its DNS name, as for `AuthKerberos`:
+
+```go
+pool, err := psrp.Open(ctx, psrp.Config{
+	Host: "web01.corp.example.com", Auth: psrp.AuthCredSSP,
+	CredSSP:  psrp.CredSSPConfig{Kerberos: true},
+	Username: "deploy@CORP.EXAMPLE.COM", Password: password,
+})
+```
+
+#### Without handing over the password: Kerberos delegation
+
+Kerberos can also give the server a way to act for you, set up in Active
+Directory instead of in this library. With resource-based constrained
+delegation the machine you want to reach allows the server you connect
+to, for example a file server allowing `web01`:
+
+```powershell
+Set-ADComputer -Identity fileserver -PrincipalsAllowedToDelegateToAccount (Get-ADComputer web01)
+```
+
+No client change is needed: connect with `AuthKerberos` as usual. It
+works for file shares and other services, but not for a further WinRM
+connection from the server, and the domain controller caches a refusal
+for 15 minutes (`klist purge -li 0x3e7` on the server clears it). See
+Microsoft's [second hop guide](https://learn.microsoft.com/en-us/powershell/scripting/security/remoting/ps-remoting-second-hop)
+for all options. Unconstrained delegation (forwarding your Kerberos
+ticket to the server) is not supported: Microsoft rates it less secure
+than CredSSP and for test setups only.
 
 ### Client certificates
 
@@ -293,17 +325,19 @@ v, ok := o.Property("Length")
 
 ## Not supported (yet)
 
-Kerberos delegation (use CredSSP for the second hop), CredSSP with
-Kerberos inside (NTLM is used), the console screen buffer, Kerberos message
-encryption with RC4 keys (use HTTPS for RC4-only accounts), the
-PowerShell 7 SSH transport.
+Forwarding your Kerberos ticket to the server (unconstrained delegation;
+use CredSSP or resource-based constrained delegation, see above), the
+console screen buffer (`GetBufferContents`; Windows PowerShell 5.1 never
+asks for it), Kerberos message encryption with RC4 keys (use HTTPS for
+RC4-only accounts), the PowerShell 7 SSH transport.
 
 ## Compatibility
 
 Tested with Windows PowerShell 5.1 (protocol 2.3) on:
 
-- Windows Server 2022: NTLM and Kerberos over HTTP and HTTPS, a JEA
-  endpoint, host callbacks, large data, cancellation, parallel pipelines.
+- Windows Server 2022: NTLM, Kerberos, CredSSP (NTLM and Kerberos
+  inside) and client certificates over HTTP and HTTPS, a JEA endpoint,
+  host callbacks, large data, cancellation, parallel pipelines.
 - Windows Server 2016: NTLM over HTTP and HTTPS, host callbacks, large
   data, cancellation, parallel pipelines.
 
@@ -322,7 +356,7 @@ Live tests run against a real host when these are set:
 |---|---|
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM tests over HTTP and HTTPS |
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests |
-| `GOPSRP_CREDSSP_SHARE` | CredSSP test: a UNC path on another machine (needs CredSSP allowed on the server) |
+| `GOPSRP_CREDSSP_SHARE` | CredSSP tests: a UNC path on another machine (needs CredSSP allowed on the server); with the Kerberos variables also CredSSP with Kerberos inside |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate test (certificate mapped to that local account) |
 | `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |
 

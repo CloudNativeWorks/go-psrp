@@ -1,8 +1,8 @@
 // Package credssp implements the client side of the Credential Security
 // Support Provider protocol (MS-CSSP) as WinRM uses it: a TLS session
-// carried in HTTP Authorization headers, NTLM inside it, the server's
-// public key bound to the authentication, and the user's password sent
-// to the server so that it can use it for further hops.
+// carried in HTTP Authorization headers, NTLM or Kerberos inside it,
+// the server's public key bound to the authentication, and the user's
+// password sent to the server so that it can use it for further hops.
 package credssp
 
 import (

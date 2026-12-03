@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
+	psrp "github.com/CloudNativeWorks/go-psrp"
 	"github.com/CloudNativeWorks/go-psrp/clixml"
 )
 
@@ -94,5 +96,18 @@ func TestKeyInfo(t *testing.T) {
 	k, err := h.ReadKey(t.Context(), 0)
 	if err != nil || k.Character != 'x' {
 		t.Fatalf("%+v %v", k, err)
+	}
+}
+
+func TestConfigCredSSPKerberos(t *testing.T) {
+	for auth, want := range map[string]psrp.AuthMethod{"credssp": psrp.AuthCredSSP, "CredSSP-Kerberos": psrp.AuthCredSSP, "kerberos": psrp.AuthKerberos} {
+		cfg, err := config(options{host: "h", user: "u@CORP.EXAMPLE", auth: auth, realm: "CORP.EXAMPLE", kdc: "dc1"}, strings.NewReader("pw\n"), io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kerb := auth != "credssp"
+		if cfg.Auth != want || cfg.CredSSP.Kerberos != (auth == "CredSSP-Kerberos") || (cfg.Kerberos.Realm == "CORP.EXAMPLE") != kerb {
+			t.Fatalf("%s: %+v", auth, cfg)
+		}
 	}
 }

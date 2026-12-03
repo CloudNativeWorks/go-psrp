@@ -109,3 +109,57 @@ func TestLiveCredSSP(t *testing.T) {
 		}
 	})
 }
+
+// TestLiveCredSSPKerberos runs CredSSP with Kerberos inside it. It needs
+// what TestLiveCredSSP and TestLiveKerberos need.
+func TestLiveCredSSPKerberos(t *testing.T) {
+	base := liveConfig(t)
+	share := os.Getenv("GOPSRP_CREDSSP_SHARE")
+	host, realm := os.Getenv("GOPSRP_KRB_HOST"), os.Getenv("GOPSRP_KRB_REALM")
+	if share == "" || host == "" || realm == "" {
+		t.Skip("GOPSRP_CREDSSP_SHARE/GOPSRP_KRB_HOST/GOPSRP_KRB_REALM not set")
+	}
+	base.Host, base.Auth = host, AuthCredSSP
+	base.CredSSP.Kerberos = true
+	base.Kerberos.Realm = realm
+	if kdc := os.Getenv("GOPSRP_KRB_KDC"); kdc != "" {
+		base.Kerberos.KDCs = []string{kdc}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	hop := `(Get-ChildItem -LiteralPath '` + share + `' -ErrorAction Stop | Measure-Object).Count`
+	for _, tc := range []struct {
+		name string
+		tls  bool
+	}{{"http-sealed", false}, {"https", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			c.UseTLS = tc.tls
+			pool, err := Open(ctx, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close(ctx)
+			res, err := pool.PowerShell().AddScript(hop).Invoke(ctx)
+			if err != nil {
+				t.Fatalf("second hop with CredSSP over Kerberos: %v", err)
+			}
+			t.Logf("%s has %v entries", share, res.Output)
+			blob := strings.Repeat("y", 300_000)
+			res, err = pool.PowerShell().AddCommand("Write-Output").AddArgument(blob).Invoke(ctx)
+			if err != nil || res.Output[0] != blob {
+				t.Fatalf("round trip: %v", err)
+			}
+		})
+	}
+	// A service principal nobody has: the Kerberos path is the one used.
+	t.Run("unknown-spn-fails", func(t *testing.T) {
+		c := base
+		c.Kerberos.SPN = "HTTP/no-such-host." + strings.ToLower(realm)
+		if _, err := Open(ctx, c); err == nil {
+			t.Fatal("opened with a service principal that does not exist")
+		} else {
+			t.Logf("refused: %v", err)
+		}
+	})
+}
