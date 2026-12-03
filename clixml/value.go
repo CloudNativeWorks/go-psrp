@@ -40,6 +40,12 @@ type Char uint16
 // Decimal is a System.Decimal in its invariant text form.
 type Decimal string
 
+// TimeSpan is a System.TimeSpan outside time.Duration's range (about
+// ±292 years), kept in its XML duration form, e.g. TimeSpan.MaxValue
+// "P10675199DT2H48M5.4775807S". Shorter TimeSpans decode to
+// time.Duration.
+type TimeSpan string
+
 // Version is a System.Version such as "5.1.20348.558".
 type Version string
 

@@ -105,13 +105,13 @@ func openBody(s Sealer, body []byte) ([]byte, error) {
 		if len(rest) < 4 {
 			return nil, errBadEncrypted
 		}
-		hlen := int(binary.LittleEndian.Uint32(rest))
+		hlen := binary.LittleEndian.Uint32(rest)
 		rest = rest[4:]
-		if hlen > len(rest) {
+		if uint64(hlen) > uint64(len(rest)) {
 			return nil, errBadEncrypted
 		}
-		header := rest[:hlen]
-		rest = rest[hlen:]
+		header := rest[:int(hlen)]
+		rest = rest[int(hlen):]
 		// The data runs to the next boundary; prefer the stated length
 		// when a boundary sits exactly there.
 		end := length

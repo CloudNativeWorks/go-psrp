@@ -156,6 +156,7 @@ type Defragmenter struct {
 	// MaxMessage bounds one reassembled message (default 64 MiB).
 	MaxMessage int
 	pending    map[uint64]*partial
+	held       int // bytes of all unfinished messages
 }
 
 type partial struct {
@@ -181,10 +182,11 @@ func (d *Defragmenter) Feed(b []byte) ([][]byte, error) {
 		id := binary.BigEndian.Uint64(b)
 		fid := binary.BigEndian.Uint64(b[8:])
 		flags := b[16]
-		n := int(binary.BigEndian.Uint32(b[17:]))
-		if n > len(b)-fragmentHeader {
+		n32 := binary.BigEndian.Uint32(b[17:])
+		if uint64(n32) > uint64(len(b)-fragmentHeader) {
 			return done, errors.New("psrp: fragment longer than its data")
 		}
+		n := int(n32)
 		blob := b[fragmentHeader : fragmentHeader+n]
 		b = b[fragmentHeader+n:]
 
@@ -198,14 +200,19 @@ func (d *Defragmenter) Feed(b []byte) ([][]byte, error) {
 		} else if p == nil || fid != p.next {
 			return done, fmt.Errorf("psrp: object %d fragment %d out of order", id, fid)
 		}
-		if len(p.buf)+len(blob) > limit {
+		// One message, and all unfinished ones together, stay within the
+		// limit: a server cannot open endless objects and never end them.
+		if len(p.buf)+len(blob) > limit || d.held+len(blob) > limit {
+			d.held -= len(p.buf)
 			delete(d.pending, id)
 			return done, fmt.Errorf("psrp: message larger than %d bytes", limit)
 		}
 		p.buf = append(p.buf, blob...)
+		d.held += len(blob)
 		p.next++
 		if flags&2 != 0 {
 			done = append(done, p.buf)
+			d.held -= len(p.buf)
 			delete(d.pending, id)
 		}
 	}

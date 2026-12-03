@@ -12,6 +12,35 @@ may change the API.
   logs a Kerberos logon and the delegated password reaches a file share.
 - README: how to reach other machines with resource-based constrained
   delegation, without handing over the password.
+- `Config.OpenTimeout` (default 3 minutes, as PowerShell's): `Open` no
+  longer waits forever for a pool that never opens.
+- `clixml.TimeSpan` holds a TimeSpan beyond `time.Duration`'s range
+  (for example `TimeSpan.MaxValue`), which used to decode to a wrong
+  value.
+- A SecureString in a command's output is decrypted: Windows PowerShell
+  encrypts it with a session key before any key exchange, and the client
+  now runs the exchange, which hands out that key.
+
+Fixed (found by a review of the whole library):
+
+- Malformed answers no longer crash the process: a short Kerberos wrap
+  token or AP-REP, a negative error category, an object referring to
+  itself (in input, output and the `psrp` tool's printing).
+- An answer's headers are capped at 1 MiB, and unfinished fragments
+  together at the message limit.
+- A Receive whose answer had begun is not sent again on a new
+  connection (its output would have been lost).
+- On an encrypted connection an unencrypted answer is refused, and the
+  connection is not reused after one.
+- A key exchange given up on no longer breaks every later one.
+- A cancelled pipeline is also released on the server (terminate), and
+  one that ends without a final state is an error, not a success.
+- `Close` also closes connections in use; nothing is sent afterwards.
+- A CredSSP authentication that fails no longer leaves a goroutine.
+- The AP-REP must answer this request (RFC 4120 3.2.5).
+- Shared objects are encoded once and referred to (they grew
+  exponentially); a `Decimal` must be a number; U+FFFE/U+FFFF are
+  escaped; a progress record (`<PR>`) and a URI with a bare `%` decode.
 
 ## v0.2.0 — 2026-12-03
 

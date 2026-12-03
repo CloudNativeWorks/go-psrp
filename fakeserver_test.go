@@ -32,16 +32,19 @@ type fakeServer struct {
 	t  *testing.T
 	mu sync.Mutex
 
-	rpid     [16]byte
-	shellID  string
-	pool     [][]byte // pending stream chunks of the pool
-	cmds     map[string]*fakeCmd
-	frag     psrpmsg.Fragmenter
-	poolDef  psrpmsg.Defragmenter
-	cipher   *sessionCipher
-	requests []string // actions in order
-	signals  []string
-	deleted  bool
+	rpid    [16]byte
+	shellID string
+	pool    [][]byte // pending stream chunks of the pool
+	cmds    map[string]*fakeCmd
+	frag    psrpmsg.Fragmenter
+	poolDef psrpmsg.Defragmenter
+	cipher  *sessionCipher
+	key     []byte
+	// neverOpen leaves the pool short of the Opened state.
+	neverOpen bool
+	requests  []string // actions in order
+	signals   []string
+	deleted   bool
 	// perReceive caps the stream elements of one Receive answer.
 	perReceive   int
 	disconnected bool
@@ -149,7 +152,9 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.rpid = m.RPID
 		f.queuePool(psrpmsg.SessionCapability, `<Obj RefId="0"><MS><Version N="protocolversion">2.3</Version><Version N="PSVersion">2.0</Version><Version N="SerializationVersion">1.1.0.1</Version></MS></Obj>`)
 		f.queuePool(psrpmsg.ApplicationPrivateData, `<Obj RefId="0"><MS><Obj N="ApplicationPrivateData" RefId="1"><TN RefId="0"><T>System.Management.Automation.PSPrimitiveDictionary</T><T>System.Collections.Hashtable</T><T>System.Object</T></TN><DCT><En><S N="Key">PSVersionTable</S><Obj N="Value" RefId="2"><TNRef RefId="0" /><DCT><En><S N="Key">PSVersion</S><Version N="Value">5.1.0.0</Version></En></DCT></Obj></En></DCT></Obj></MS></Obj>`)
-		f.queuePool(psrpmsg.RunspacePoolState, `<Obj RefId="0"><MS><I32 N="RunspaceState">2</I32></MS></Obj>`)
+		if !f.neverOpen {
+			f.queuePool(psrpmsg.RunspacePoolState, `<Obj RefId="0"><MS><I32 N="RunspaceState">2</I32></MS></Obj>`)
+		}
 		reply(`<rsp:Shell><rsp:ShellId>` + fakeShellID + `</rsp:ShellId></rsp:Shell>`)
 	case "Receive":
 		id := req.Body.Receive.Stream.ID
@@ -399,6 +404,14 @@ func (f *fakeServer) run(c *fakeCmd) {
 		n := c.args[0].(int32)
 		f.queue(c, psrpmsg.PipelineOutput, f.encode(strings.Repeat("y", int(n))))
 		f.finish(c, ok)
+	case "Make-Secure":
+		f.ensureKey()
+		f.queue(c, psrpmsg.PipelineOutput, f.encode(clixml.SecureString(c.args[0].(string))))
+		f.finish(c, ok)
+	case "No-State":
+		// Done without a final pipeline state.
+		f.queue(c, psrpmsg.PipelineOutput, f.encode("partial"))
+		c.finished = true
 	case "Echo-Secure":
 		s := c.args[0].(clixml.SecureString)
 		f.queue(c, psrpmsg.PipelineOutput, f.encode("plain:"+string(s)))
@@ -418,6 +431,9 @@ func (f *fakeServer) run(c *fakeCmd) {
 		// finishes when the answer arrives.
 		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">-100</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>WriteLine2</ToString><I32>16</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST><S>hello host</S></LST></Obj></MS></Obj>`)
 		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">7</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadLine</ToString><I32>11</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST /></Obj></MS></Obj>`)
+	case "AskSecure":
+		// ReadLineAsSecureString; the command finishes with the answer.
+		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">9</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadLineAsSecureString</ToString><I32>12</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST /></Obj></MS></Obj>`)
 	case "AskKey":
 		// SetWindowTitle (no answer), then ReadKey with NoEcho|IncludeKeyDown.
 		f.queue(c, psrpmsg.PipelineHostCall, `<Obj RefId="0"><MS><I64 N="ci">-100</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>SetWindowTitle</ToString><I32>42</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST><S>new title</S></LST></Obj></MS></Obj>`)
@@ -447,8 +463,7 @@ func (f *fakeServer) answerPublicKey(data []byte) {
 	mod := slices.Clone(blob[20:])
 	slices.Reverse(mod)
 	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(mod), E: int(binary.LittleEndian.Uint32(blob[16:20]))}
-	key := make([]byte, 32)
-	rand.Read(key)
+	key := f.ensureKey()
 	enc, err := rsa.EncryptPKCS1v15(rand.Reader, pub, key) //nolint:staticcheck // protocol
 	if err != nil {
 		f.t.Errorf("fake server: %v", err)
@@ -457,6 +472,17 @@ func (f *fakeServer) answerPublicKey(data []byte) {
 	slices.Reverse(enc)
 	simple := append([]byte{1, 2, 0, 0, 0x10, 0x66, 0, 0, 0, 0xa4, 0, 0}, enc...)
 	f.queuePool(psrpmsg.EncryptedSessionKey, `<Obj RefId="0"><MS><S N="EncryptedSessionKey">`+base64.StdEncoding.EncodeToString(simple)+`</S></MS></Obj>`)
-	block, _ := aes.NewCipher(key)
-	f.cipher = &sessionCipher{block: block}
+}
+
+// ensureKey makes the session key the first time one is needed, as
+// Windows PowerShell does: it encrypts SecureString output with it before
+// any exchange, and a later exchange hands out the same key.
+func (f *fakeServer) ensureKey() []byte {
+	if f.key == nil {
+		f.key = make([]byte, 32)
+		rand.Read(f.key)
+		block, _ := aes.NewCipher(f.key)
+		f.cipher = &sessionCipher{block: block}
+	}
+	return f.key
 }

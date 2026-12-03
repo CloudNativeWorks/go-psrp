@@ -3,6 +3,7 @@ package psrpmsg
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 )
@@ -96,4 +97,26 @@ func FuzzDefragment(f *testing.F) {
 		d := Defragmenter{MaxMessage: 1 << 16}
 		_, _ = d.Feed(b)
 	})
+}
+
+// Many unfinished objects together may not hold more than one message's
+// worth of memory.
+func TestDefragmenterBoundsPendingObjects(t *testing.T) {
+	d := Defragmenter{MaxMessage: 1000}
+	frag := func(id uint64) []byte {
+		b := make([]byte, fragmentHeader+400)
+		binary.BigEndian.PutUint64(b, id)
+		b[16] = 1 // start, no end
+		binary.BigEndian.PutUint32(b[17:], 400)
+		return b
+	}
+	var err error
+	for id := range uint64(10) {
+		if _, err = d.Feed(frag(id)); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		t.Fatal("ten unfinished objects of 400 bytes accepted with a 1000-byte limit")
+	}
 }

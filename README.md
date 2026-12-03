@@ -46,7 +46,8 @@ res, err := pool.PowerShell().
 - CLIXML serialization of the PowerShell primitive types, objects,
   lists, dictionaries, enums and object references (`clixml` package).
 - `SecureString` values with the PSRP session key exchange (RSA +
-  AES-256), done automatically the first time a `SecureString` is sent.
+  AES-256), done automatically the first time a `SecureString` is sent
+  or received.
 - Authentication:
 
   | Method | HTTP (5985) | HTTPS (5986) |
@@ -290,9 +291,12 @@ with the default and 4.2 s with `MaxRunspaces: 4`.
 
 `clixml` maps Go types to PowerShell types: `string`, `bool`, `int32`,
 `int64`, `[]byte` (`byte[]`), `time.Time` (`DateTime`), `time.Duration`
-(`TimeSpan`), `clixml.SecureString`, `[]any` (`Object[]`),
-`map[string]any` (`Hashtable`) and more. Objects come back as
-`*clixml.Object` with their type names and properties:
+(`TimeSpan`; one beyond about ±292 years, such as `TimeSpan.MaxValue`,
+comes back as `clixml.TimeSpan`), `clixml.SecureString`, `[]any`
+(`Object[]`), `map[string]any` (`Hashtable`) and more. Objects come back
+as `*clixml.Object` with their type names and properties; an object that
+appears twice, or inside itself, is the same `*clixml.Object` and is sent
+back as a reference:
 
 ```go
 o := res.Output[0].(*clixml.Object)

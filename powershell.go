@@ -323,10 +323,20 @@ func (p *RunspacePool) signal(ctx context.Context, cmdID, code string) error {
 
 // decode turns a pipeline message into an Event; state is non-nil when
 // the pipeline reached a final state (pointing to nil on success).
-func (p *RunspacePool) decode(m *psrpmsg.Message) (*Event, *error, error) {
+func (p *RunspacePool) decode(ctx context.Context, m *psrpmsg.Message) (*Event, *error, error) {
 	v, err := p.unmarshal(m.Data)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !p.hasSessionKey() && containsEncrypted(v) {
+		// Windows PowerShell encrypts SecureString output with a session
+		// key it makes on its own; the key exchange hands out that key.
+		if err := p.ExchangeKeys(ctx); err != nil {
+			return nil, nil, err
+		}
+		if v, err = p.unmarshal(m.Data); err != nil {
+			return nil, nil, err
+		}
 	}
 	o, _ := v.(*clixml.Object)
 	switch m.Type {
@@ -366,39 +376,59 @@ func (p *RunspacePool) decode(m *psrpmsg.Message) (*Event, *error, error) {
 }
 
 func containsSecure(v any) bool {
-	switch x := v.(type) {
-	case clixml.SecureString:
-		return true
-	case []any:
-		return slices.ContainsFunc(x, containsSecure)
-	case map[string]any:
-		for _, e := range x {
-			if containsSecure(e) {
-				return true
-			}
-		}
-	case *clixml.Object:
-		if x == nil {
-			return false
-		}
-		if containsSecure(x.Value) {
+	return anyValue(v, func(x any) bool { _, ok := x.(clixml.SecureString); return ok })
+}
+
+func containsEncrypted(v any) bool {
+	return anyValue(v, func(x any) bool { _, ok := x.(clixml.EncryptedSecureString); return ok })
+}
+
+// anyValue reports whether pred holds for v or anything inside it. Each
+// object is visited once: decoded output can share objects and refer to
+// itself.
+func anyValue(v any, pred func(any) bool) bool {
+	seen := map[*clixml.Object]bool{}
+	var walk func(v any) bool
+	walk = func(v any) bool {
+		if pred(v) {
 			return true
 		}
-		for _, list := range [][]clixml.Property{x.Adapted, x.Extended} {
-			for _, p := range list {
-				if containsSecure(p.Value) {
+		switch x := v.(type) {
+		case []any:
+			return slices.ContainsFunc(x, walk)
+		case map[string]any:
+			for _, e := range x {
+				if walk(e) {
+					return true
+				}
+			}
+		case clixml.Object:
+			return walk(&x)
+		case *clixml.Object:
+			if x == nil || seen[x] {
+				return false
+			}
+			seen[x] = true
+			if walk(x.Value) {
+				return true
+			}
+			for _, list := range [][]clixml.Property{x.Adapted, x.Extended} {
+				for _, p := range list {
+					if walk(p.Value) {
+						return true
+					}
+				}
+			}
+			if slices.ContainsFunc(x.Items, walk) {
+				return true
+			}
+			for _, e := range x.Dict {
+				if walk(e.Key) || walk(e.Value) {
 					return true
 				}
 			}
 		}
-		if slices.ContainsFunc(x.Items, containsSecure) {
-			return true
-		}
-		for _, e := range x.Dict {
-			if containsSecure(e.Key) || containsSecure(e.Value) {
-				return true
-			}
-		}
+		return false
 	}
-	return false
+	return walk(v)
 }

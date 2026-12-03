@@ -353,7 +353,12 @@ func printOutput(w io.Writer, v any, asJSON bool) {
 }
 
 // short renders a property value on one line, like Format-List.
-func short(v any) any {
+func short(v any) any { return shortDepth(v, 0) }
+
+func shortDepth(v any, depth int) any {
+	if depth > 3 {
+		return "..."
+	}
 	switch x := v.(type) {
 	case *clixml.Object:
 		if x == nil {
@@ -365,7 +370,7 @@ func short(v any) any {
 		if x.Kind != clixml.NoList {
 			parts := make([]string, len(x.Items))
 			for i, it := range x.Items {
-				parts[i] = fmt.Sprint(short(it))
+				parts[i] = fmt.Sprint(shortDepth(it, depth+1))
 			}
 			return "{" + strings.Join(parts, ", ") + "}"
 		}
@@ -379,13 +384,34 @@ func short(v any) any {
 }
 
 // plain turns a deserialized value into something encoding/json prints
-// usefully: objects become maps of their properties.
+// usefully: objects become maps of their properties. An object inside
+// itself is cut off, and so is output past a size budget (shared objects
+// are written out at each place they appear).
 func plain(v any) any {
+	f := &flattener{onPath: map[*clixml.Object]bool{}, budget: 200000}
+	return f.plain(v)
+}
+
+type flattener struct {
+	onPath map[*clixml.Object]bool
+	budget int
+}
+
+func (f *flattener) plain(v any) any {
+	if f.budget--; f.budget < 0 {
+		return "..."
+	}
+	plain := f.plain
 	switch x := v.(type) {
 	case *clixml.Object:
 		if x == nil {
 			return nil
 		}
+		if f.onPath[x] {
+			return "(circular reference)"
+		}
+		f.onPath[x] = true
+		defer delete(f.onPath, x)
 		switch {
 		case x.IsDict:
 			m := make(map[string]any, len(x.Dict))

@@ -175,7 +175,7 @@ func (p *RunspacePool) hostCall(ctx context.Context, m *psrpmsg.Message, cmdID s
 	if !hasReturn && callErr == nil {
 		return nil
 	}
-	if containsSecure(ret) {
+	if callErr == nil && containsSecure(ret) {
 		if err := p.ExchangeKeys(ctx); err != nil {
 			return err
 		}

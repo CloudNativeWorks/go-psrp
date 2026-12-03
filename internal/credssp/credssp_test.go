@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestInteropPyspnego runs the whole exchange against pyspnego's CredSSP
@@ -126,5 +128,26 @@ func TestPubKeyAuth(t *testing.T) {
 	a, b := pubKeyAuth(key, true, make([]byte, 32)), pubKeyAuth(key, false, make([]byte, 32))
 	if len(a) != 32 || bytes.Equal(a, b) {
 		t.Fatal("binding hashes")
+	}
+}
+
+// An abandoned handshake (the server refused CredSSP, the connection
+// broke) must not leave its TLS goroutine behind.
+func TestAbandonedHandshakeLeavesNoGoroutine(t *testing.T) {
+	before := runtime.NumGoroutine()
+	for range 50 {
+		h := (&Client{User: "u", Password: "p"}).Start()
+		if _, err := h.Step(nil); err != nil {
+			t.Fatal(err)
+		}
+		h.Close()
+		h.Close() // twice is harmless
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > before+2 {
+		t.Fatalf("goroutines %d -> %d", before, n)
 	}
 }

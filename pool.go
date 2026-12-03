@@ -94,6 +94,9 @@ func newPool(cfg Config) (*RunspacePool, error) {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = cfg.OperationTimeout + 30*time.Second
 	}
+	if cfg.OpenTimeout <= 0 {
+		cfg.OpenTimeout = 3 * time.Minute
+	}
 	if cfg.MinRunspaces <= 0 {
 		cfg.MinRunspaces = 1
 	}
@@ -156,6 +159,8 @@ func (p *RunspacePool) marshal(v any) ([]byte, error) {
 }
 
 func (p *RunspacePool) open(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.OpenTimeout)
+	defer cancel()
 	capData, _ := p.marshal(sessionCapability())
 	initData, err := p.marshal(initRunspacePool(int32(p.cfg.MinRunspaces), int32(p.cfg.MaxRunspaces), p.cfg.HostUI != nil, p.rawState(ctx)))
 	if err != nil {
@@ -354,6 +359,11 @@ func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
 		}
 		for _, m := range msgs {
 			if _, err := p.poolMessage(m); err != nil {
+				if errors.Is(err, errStaleSessionKey) {
+					// The answer to an exchange that was given up on.
+					p.log.Debug("stale session key answer skipped", "err", err)
+					continue
+				}
 				return err
 			}
 		}

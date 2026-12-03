@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,8 +29,15 @@ type Encoder struct {
 	b     strings.Builder
 	objID int
 	tnIDs map[string]int
-	depth int
+	// objIDs are the objects written so far, by RefId.
+	objIDs map[*Object]int
+	depth  int
 }
+
+var (
+	decimalText  = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)$`)
+	durationText = regexp.MustCompile(`^-?P([0-9]+D)?(T([0-9]+H)?([0-9]+M)?([0-9]+(\.[0-9]+)?S)?)?$`)
+)
 
 // maxEncodeDepth bounds nesting; it also stops a decoded object that
 // refers to itself from encoding forever.
@@ -92,7 +100,15 @@ func (e *Encoder) encode(name string, v any) error {
 	case float64:
 		e.prim("Db", name, formatFloat(x, 64))
 	case Decimal:
+		if !decimalText.MatchString(string(x)) {
+			return fmt.Errorf("clixml: %q is not a decimal number", string(x))
+		}
 		e.prim("D", name, string(x))
+	case TimeSpan:
+		if !durationText.MatchString(string(x)) {
+			return fmt.Errorf("clixml: %q is not a TimeSpan", string(x))
+		}
+		e.prim("TS", name, string(x))
 	case time.Time:
 		e.prim("DT", name, x.Format("2006-01-02T15:04:05.9999999Z07:00"))
 	case time.Duration:
@@ -151,6 +167,11 @@ func (e *Encoder) encodeObject(name string, o *Object) error {
 	if o == nil {
 		return e.encode(name, nil)
 	}
+	if id, ok := e.objIDs[o]; ok {
+		// Written already (shared, or an object that refers to itself).
+		e.b.WriteString(`<Ref RefId="` + strconv.Itoa(id) + `"` + e.nameAttr(name) + " />")
+		return nil
+	}
 	e.depth++
 	defer func() { e.depth-- }()
 	if e.depth > maxEncodeDepth {
@@ -158,6 +179,10 @@ func (e *Encoder) encodeObject(name string, o *Object) error {
 	}
 	id := e.objID
 	e.objID++
+	if e.objIDs == nil {
+		e.objIDs = map[*Object]int{}
+	}
+	e.objIDs[o] = id
 	e.b.WriteString(`<Obj RefId="` + strconv.Itoa(id) + `"` + e.nameAttr(name) + ">")
 	if len(o.TypeNames) > 0 {
 		key := strings.Join(o.TypeNames, "\x00")
@@ -313,7 +338,7 @@ func escapeText(s string) string {
 			b.WriteString("_x005F_")
 		case r == utf8.RuneError && size == 1:
 			b.WriteString("_xFFFD_")
-		case r <= 0x1f || (r >= 0x7f && r <= 0x9f):
+		case r <= 0x1f || (r >= 0x7f && r <= 0x9f) || r == 0xfffe || r == 0xffff:
 			fmt.Fprintf(&b, "_x%04X_", r)
 		case r > 0xffff:
 			r1, r2 := utf16.EncodeRune(r)

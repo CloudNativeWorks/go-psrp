@@ -57,6 +57,16 @@ func newExchangeKey() (*rsa.PrivateKey, string, error) {
 	return k, base64.StdEncoding.EncodeToString(blob), nil
 }
 
+// errStaleSessionKey marks a session key answer for another (abandoned)
+// key exchange: it does not decrypt with the pending key.
+var errStaleSessionKey = errors.New("stale session key answer")
+
+func (p *RunspacePool) hasSessionKey() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.keyExchanged
+}
+
 // acceptSessionKey decrypts the server's SIMPLEBLOB with the pending RSA
 // key and installs the session cipher.
 func (p *RunspacePool) acceptSessionKey(b64 string) error {
@@ -67,7 +77,7 @@ func (p *RunspacePool) acceptSessionKey(b64 string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.pendingKey == nil {
-		return errors.New("psrp: session key received without a key exchange")
+		return fmt.Errorf("psrp: session key received without a key exchange: %w", errStaleSessionKey)
 	}
 	enc := slices.Clone(blob[12:])
 	slices.Reverse(enc)
@@ -78,7 +88,7 @@ func (p *RunspacePool) acceptSessionKey(b64 string) error {
 	// PSRP mandates PKCS #1 v1.5 for this exchange.
 	key, err := rsa.DecryptPKCS1v15(nil, p.pendingKey, enc) //nolint:staticcheck // fixed by the protocol
 	if err != nil {
-		return fmt.Errorf("psrp: decrypt session key: %w", err)
+		return fmt.Errorf("psrp: decrypt session key: %w: %w", errStaleSessionKey, err)
 	}
 	if len(key) != 32 {
 		return fmt.Errorf("psrp: session key is %d bytes, want 32", len(key))

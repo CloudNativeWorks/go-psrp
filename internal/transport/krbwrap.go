@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/jcmturner/gokrb5/v8/crypto"
+	"github.com/jcmturner/gokrb5/v8/crypto/etype"
 	"github.com/jcmturner/gokrb5/v8/types"
 )
 
@@ -110,8 +111,14 @@ func (s *krbSealer) Unwrap(header, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := et.DecryptMessage(s.key.KeyValue, body, usageAcceptorSeal)
-	if err != nil {
+	if len(body) < minCipher(et)+ec+16 {
+		return nil, errors.New("kerberos: wrap token too short")
+	}
+	var plain []byte
+	if err := krbSafe(func() (err error) {
+		plain, err = et.DecryptMessage(s.key.KeyValue, body, usageAcceptorSeal)
+		return err
+	}); err != nil {
 		return nil, fmt.Errorf("kerberos: decrypt: %w", err)
 	}
 	if len(plain) < ec+16 {
@@ -129,6 +136,23 @@ func (s *krbSealer) Unwrap(header, data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("kerberos: wrap token sequence %d, expected %d", seq, want)
 	}
 	return plain[:len(plain)-ec-16], nil
+}
+
+// minCipher is the shortest ciphertext of an encryption type: the
+// confounder and the checksum. gokrb5 slices without checking.
+func minCipher(et etype.EType) int {
+	return et.GetConfounderByteSize() + et.GetHMACBitLength()/8
+}
+
+// krbSafe turns a panic inside gokrb5 (it trusts lengths in what the
+// peer sent) into an error.
+func krbSafe(f func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("kerberos: malformed message (%v)", r)
+		}
+	}()
+	return f()
 }
 
 func rotateRight(b []byte, n int) []byte {

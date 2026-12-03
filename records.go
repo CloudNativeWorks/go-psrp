@@ -58,7 +58,7 @@ func newErrorRecord(o *clixml.Object) *ErrorRecord {
 	}
 	e.TargetObject, _ = o.Property("TargetObject")
 	if c, ok := o.Property("ErrorCategory_Category"); ok {
-		if n, ok := c.(int32); ok && int(n) < len(errorCategories) {
+		if n, ok := c.(int32); ok && n >= 0 && int(n) < len(errorCategories) {
 			e.Category = errorCategories[n]
 		}
 	}

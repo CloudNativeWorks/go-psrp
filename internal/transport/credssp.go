@@ -73,6 +73,7 @@ type credsspHandshake struct{ h *credssp.Handshake }
 
 func (h *credsspHandshake) Step(in []byte) ([]byte, error) { return h.h.Step(in) }
 func (h *credsspHandshake) Done() bool                     { return h.h.Done() }
+func (h *credsspHandshake) Close()                         { h.h.Close() }
 func (h *credsspHandshake) Sealer() (Sealer, error) {
 	if !h.h.Done() {
 		return nil, errors.New("transport: CredSSP context not established")

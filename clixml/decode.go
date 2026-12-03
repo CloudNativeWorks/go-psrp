@@ -150,6 +150,8 @@ func (d *Decoder) element(start xml.StartElement) (any, error) {
 		return o, nil
 	case "Nil":
 		return nil, d.x.Skip()
+	case "PR":
+		return d.progressRecord()
 	}
 	raw, err := d.text()
 	if err != nil {
@@ -236,6 +238,9 @@ func (d *Decoder) primitive(tag, raw string) (any, error) {
 		return t, nil
 	case "TS":
 		v, err := parseDuration(strings.TrimSpace(raw))
+		if errors.Is(err, errDurationRange) {
+			return TimeSpan(strings.TrimSpace(raw)), nil
+		}
 		if err != nil {
 			return nil, bad(err)
 		}
@@ -255,7 +260,12 @@ func (d *Decoder) primitive(tag, raw string) (any, error) {
 	case "G":
 		return ParseGUID(strings.TrimSpace(raw))
 	case "URI":
-		u, err := url.Parse(unescape(raw))
+		s := unescape(raw)
+		u, err := url.Parse(s)
+		if err != nil {
+			// .NET writes a Uri unescaped: a lone "%" is literal there.
+			u, err = url.Parse(escapeBarePercent(s))
+		}
 		if err != nil {
 			return nil, bad(err)
 		}
@@ -279,11 +289,78 @@ func (d *Decoder) primitive(tag, raw string) (any, error) {
 			return nil, bad(err)
 		}
 		return SecureString(fromUTF16(pt)), nil
-	case "PR": // PSPrimitiveDictionary as a primitive is not used on the wire
-		return unescape(raw), nil
 	}
 	return nil, fmt.Errorf("clixml: unknown element <%s>", tag)
 }
+
+// progressRecord reads the ProgressRecord known type (MS-PSRP 2.2.5.2.6).
+// Its third element is the current operation (S or Nil).
+func (d *Decoder) progressRecord() (*Object, error) {
+	names := map[string]string{
+		"AV": "Activity", "AI": "ActivityId", "PI": "ParentActivityId", "PC": "PercentComplete",
+		"T": "RecordType", "SR": "SecondsRemaining", "SD": "StatusDescription",
+	}
+	o := &Object{TypeNames: []string{"System.Management.Automation.ProgressRecord", "System.Object"}}
+	for {
+		s, err := d.nextStart()
+		if errors.Is(err, errEnd) {
+			return o, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		tag := s.Name.Local
+		name, known := names[tag]
+		var v any
+		switch {
+		case !known && (tag == "Nil" || tag == "S" || tag == "Obj" || tag == "Ref"):
+			name = "CurrentOperation"
+			if v, err = d.element(s); err != nil {
+				return nil, err
+			}
+		case !known:
+			name = "CurrentOperation"
+			raw, err := d.text()
+			if err != nil {
+				return nil, err
+			}
+			v = unescape(raw)
+		default:
+			raw, err := d.text()
+			if err != nil {
+				return nil, err
+			}
+			switch tag {
+			case "AV", "T", "SD":
+				v = unescape(raw)
+			default:
+				n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
+				if err != nil {
+					return nil, fmt.Errorf("clixml: <PR> <%s>: %w", tag, err)
+				}
+				v = int32(n)
+			}
+		}
+		o.Adapted = append(o.Adapted, Property{Name: name, Value: v})
+	}
+}
+
+// escapeBarePercent writes "%25" for each "%" not followed by two hex
+// digits.
+func escapeBarePercent(s string) string {
+	hex := func(c byte) bool { return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F' }
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && (i+2 >= len(s) || !hex(s[i+1]) || !hex(s[i+2])) {
+			b.WriteString("%25")
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+var errDurationRange = errors.New("duration outside time.Duration's range")
 
 func (d *Decoder) object(start xml.StartElement) (*Object, error) {
 	o := &Object{}
@@ -480,7 +557,11 @@ func parseDuration(s string) (time.Duration, error) {
 		default:
 			return 0, fmt.Errorf("unsupported duration unit %q", unit)
 		}
-		d += time.Duration(math.Round(f * float64(mul)))
+		part := math.Round(f * float64(mul))
+		if math.Abs(float64(d)+part) >= math.MaxInt64 {
+			return 0, errDurationRange
+		}
+		d += time.Duration(part)
 	}
 	if neg {
 		d = -d

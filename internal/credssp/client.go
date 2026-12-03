@@ -108,6 +108,10 @@ func (c *Client) Start() *Handshake {
 	return &Handshake{c: c, conn: conn, tls: tls.Client(conn, cfg), mech: mech}
 }
 
+// Close ends an abandoned handshake: the goroutine running the TLS
+// handshake stops. It is safe to call more than once.
+func (h *Handshake) Close() { h.conn.close() }
+
 // Done reports whether the credentials were delivered.
 func (h *Handshake) Done() bool { return h.state == stDone }
 
@@ -374,12 +378,16 @@ type memConn struct {
 	in, out   bytes.Buffer
 	fed       chan struct{}
 	waiting   chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 	handshake bool
 }
 
 func newMemConn() *memConn {
-	return &memConn{fed: make(chan struct{}, 1), waiting: make(chan struct{}, 1), handshake: true}
+	return &memConn{fed: make(chan struct{}, 1), waiting: make(chan struct{}, 1), done: make(chan struct{}), handshake: true}
 }
+
+func (c *memConn) close() { c.closeOnce.Do(func() { close(c.done) }) }
 
 type wouldBlock struct{}
 
@@ -400,8 +408,14 @@ func (c *memConn) Read(p []byte) (int, error) {
 		if !hs {
 			return 0, wouldBlock{}
 		}
-		c.waiting <- struct{}{} // hand the collected output to Step
-		if _, ok := <-c.fed; !ok {
+		select {
+		case c.waiting <- struct{}{}: // hand the collected output to Step
+		case <-c.done:
+			return 0, io.EOF
+		}
+		select {
+		case <-c.fed:
+		case <-c.done:
 			return 0, io.EOF
 		}
 	}
@@ -419,7 +433,10 @@ func (c *memConn) feed(b []byte) {
 	hs := c.handshake
 	c.mu.Unlock()
 	if hs {
-		c.fed <- struct{}{}
+		select {
+		case c.fed <- struct{}{}:
+		case <-c.done:
+		}
 	}
 }
 

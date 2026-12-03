@@ -128,6 +128,9 @@ type Config struct {
 	OperationTimeout time.Duration
 	// RequestTimeout bounds one HTTP request (default OperationTimeout + 30 s).
 	RequestTimeout time.Duration
+	// OpenTimeout bounds opening the runspace pool (default 3 minutes,
+	// as PowerShell's own OpenTimeout).
+	OpenTimeout time.Duration
 	// IdleTimeout, when set, asks the server to close the runspace pool
 	// after this much inactivity.
 	IdleTimeout time.Duration

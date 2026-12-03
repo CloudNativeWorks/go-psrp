@@ -73,7 +73,11 @@ func (pl *Pipeline) Events(ctx context.Context) iter.Seq2[Event, error] {
 		stopped := false
 		defer func() {
 			if !pl.finished && !stopped && !p.isDisconnected() {
-				_ = p.signal(context.WithoutCancel(ctx), pl.cmdID, wsman.SignalStop)
+				// Stop the pipeline, then release the command: nobody
+				// reads its end any more.
+				dctx := context.WithoutCancel(ctx)
+				_ = p.signal(dctx, pl.cmdID, wsman.SignalStop)
+				_ = p.signal(dctx, pl.cmdID, wsman.SignalTerminate)
 			}
 		}()
 		for {
@@ -101,7 +105,7 @@ func (pl *Pipeline) Events(ctx context.Context) iter.Seq2[Event, error] {
 					}
 					continue
 				}
-				ev, state, err := p.decode(m)
+				ev, state, err := p.decode(ctx, m)
 				if err != nil {
 					yield(Event{}, err)
 					return
@@ -122,6 +126,7 @@ func (pl *Pipeline) Events(ctx context.Context) iter.Seq2[Event, error] {
 			}
 			if done {
 				pl.finished = true
+				yield(Event{}, errors.New("psrp: the pipeline ended without a final state"))
 				return
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
@@ -81,7 +82,7 @@ func (k *Kerberos) client() (*client.Client, error) {
 	// Without AssumePreAuthentication gokrb5 reads the account's salt from
 	// the KDC first; assuming it breaks against AD (KDC_ERR_PREAUTH_FAILED).
 	cl := client.NewWithPassword(k.User, strings.ToUpper(k.Realm), k.Password, cfg, client.DisablePAFXFAST(true))
-	if err := cl.Login(); err != nil {
+	if err := krbSafe(cl.Login); err != nil {
 		return nil, fmt.Errorf("kerberos: login: %w", err)
 	}
 	k.cl = cl
@@ -107,7 +108,12 @@ func (k *Kerberos) Start(_ context.Context, host string, cbt []byte) (Handshake,
 	if spn == "" {
 		spn = "HTTP/" + host
 	}
-	tkt, sessionKey, err := cl.GetServiceTicket(spn)
+	var tkt messages.Ticket
+	var sessionKey types.EncryptionKey
+	err = krbSafe(func() (err error) {
+		tkt, sessionKey, err = cl.GetServiceTicket(spn)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("kerberos: service ticket for %s: %w", spn, err)
 	}
@@ -137,6 +143,8 @@ func (k *Kerberos) Start(_ context.Context, host string, cbt []byte) (Handshake,
 		sessionKey: sessionKey,
 		subkey:     auth.SubKey,
 		seq:        uint64(auth.SeqNumber),
+		ctime:      auth.CTime,
+		cusec:      auth.Cusec,
 	}, nil
 }
 
@@ -193,6 +201,8 @@ type krbHandshake struct {
 	sessionKey types.EncryptionKey
 	subkey     types.EncryptionKey
 	seq        uint64
+	ctime      time.Time // the authenticator's, echoed in the AP-REP
+	cusec      int
 
 	done      bool
 	acceptor  types.EncryptionKey // the acceptor's subkey, if it sent one
@@ -213,22 +223,37 @@ func (h *krbHandshake) Step(in []byte) ([]byte, error) {
 	}
 	if tokID[0] == 3 { // KRB_ERROR
 		var ke messages.KRBError
-		if err := ke.Unmarshal(msg); err == nil {
+		if err := krbSafe(func() error { return ke.Unmarshal(msg) }); err == nil {
 			return nil, fmt.Errorf("kerberos: server error: %s", ke.Error())
 		}
 		return nil, errors.New("kerberos: server sent a KRB-ERROR")
 	}
 	var rep messages.APRep
-	if err := rep.Unmarshal(msg); err != nil {
+	if err := krbSafe(func() error { return rep.Unmarshal(msg) }); err != nil {
 		return nil, fmt.Errorf("kerberos: AP-REP: %w", err)
 	}
-	plain, err := crypto.DecryptEncPart(rep.EncPart, h.sessionKey, keyusage.AP_REP_ENCPART)
+	et, err := crypto.GetEtype(rep.EncPart.EType)
+	if err != nil {
+		return nil, fmt.Errorf("kerberos: AP-REP: %w", err)
+	}
+	if len(rep.EncPart.Cipher) < minCipher(et) {
+		return nil, errors.New("kerberos: AP-REP too short")
+	}
+	var plain []byte
+	err = krbSafe(func() (err error) {
+		plain, err = crypto.DecryptEncPart(rep.EncPart, h.sessionKey, keyusage.AP_REP_ENCPART)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("kerberos: AP-REP does not decrypt with the session key: %w", err)
 	}
 	var part messages.EncAPRepPart
-	if err := part.Unmarshal(plain); err != nil {
+	if err := krbSafe(func() error { return part.Unmarshal(plain) }); err != nil {
 		return nil, fmt.Errorf("kerberos: AP-REP: %w", err)
+	}
+	// ctime travels with second precision; cusec carries the rest.
+	if part.CTime.Unix() != h.ctime.Unix() || part.Cusec != h.cusec {
+		return nil, errors.New("kerberos: the AP-REP answers another request")
 	}
 	h.acceptor = part.Subkey
 	h.serverSeq = uint64(part.SequenceNumber)

@@ -71,8 +71,9 @@ type Transport struct {
 	cfg   Config
 	slots chan struct{}
 
-	mu   sync.Mutex
-	idle []*lane
+	mu     sync.Mutex
+	idle   []*lane
+	closed bool
 }
 
 // HTTPError is a non-200 answer. Body holds the (decrypted) SOAP fault
@@ -85,6 +86,11 @@ type HTTPError struct {
 func (e *HTTPError) Error() string {
 	return fmt.Sprintf("wsman: HTTP %d %s", e.Status, http.StatusText(e.Status))
 }
+
+// maxHeaderBytes caps the status line and headers of an answer.
+const maxHeaderBytes = 1 << 20
+
+var errHeaderTooLarge = errors.New("answer headers larger than 1 MiB")
 
 // ErrUnauthorized is returned when the server refuses the credentials.
 var ErrUnauthorized = errors.New("wsman: the server refused the credentials (HTTP 401)")
@@ -149,11 +155,37 @@ func (c Config) seal() bool {
 
 type lane struct {
 	conn     net.Conn
+	meter    *meteredConn
 	br       *bufio.Reader
 	sealer   Sealer
 	lastUsed time.Time
 	used     bool
-	closing  bool // the server announced Connection: close
+	closing  bool // the server announced Connection: close, or the lane must not be reused
+}
+
+// meteredConn counts what an answer has delivered and caps its headers.
+type meteredConn struct {
+	net.Conn
+	read       int64 // bytes read since the request was sent
+	headerLeft int64 // > 0 while headers are read
+	limitOn    bool
+}
+
+func (m *meteredConn) Read(p []byte) (int, error) {
+	if m.limitOn {
+		if m.headerLeft <= 0 {
+			return 0, errHeaderTooLarge
+		}
+		if int64(len(p)) > m.headerLeft {
+			p = p[:m.headerLeft]
+		}
+	}
+	n, err := m.Conn.Read(p)
+	m.read += int64(n)
+	if m.limitOn {
+		m.headerLeft -= int64(n)
+	}
+	return n, err
 }
 
 // Do sends one SOAP message and returns the server's SOAP answer.
@@ -174,6 +206,7 @@ func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte,
 		}
 		reused := l.used
 		resp, err := t.send(ctx, l, msg)
+		answered := l.meter.read > 0
 		if err == nil {
 			t.put(l)
 			return resp, nil
@@ -189,7 +222,9 @@ func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte,
 		if errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
 			return nil, err
 		}
-		if reused && retryable && attempt == 0 && deadConnection(err) {
+		// Only when nothing of an answer arrived: a Receive the server
+		// started to answer has handed out its output already.
+		if reused && retryable && attempt == 0 && !answered && deadConnection(err) {
 			t.cfg.Logger.Debug("retrying on a new connection", "err", err)
 			continue
 		}
@@ -198,7 +233,7 @@ func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte,
 }
 
 // deadConnection reports errors of a connection the server had already
-// closed: nothing of an answer arrived.
+// closed.
 func deadConnection(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "connection reset")
@@ -206,6 +241,10 @@ func deadConnection(err error) bool {
 
 func (t *Transport) take(ctx context.Context) (*lane, error) {
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil, fmt.Errorf("wsman: %w", net.ErrClosed)
+	}
 	for len(t.idle) > 0 {
 		l := t.idle[len(t.idle)-1]
 		t.idle = t.idle[:len(t.idle)-1]
@@ -220,20 +259,23 @@ func (t *Transport) take(ctx context.Context) (*lane, error) {
 }
 
 func (t *Transport) put(l *lane) {
-	if l.closing {
+	l.lastUsed, l.used = time.Now(), true
+	t.mu.Lock()
+	if l.closing || t.closed {
+		t.mu.Unlock()
 		_ = l.conn.Close()
 		return
 	}
-	l.lastUsed, l.used = time.Now(), true
-	t.mu.Lock()
 	t.idle = append(t.idle, l)
 	t.mu.Unlock()
 }
 
-// Close closes the idle connections.
+// Close closes the idle connections now and the ones in use when their
+// request ends; nothing more can be sent.
 func (t *Transport) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.closed = true
 	for _, l := range t.idle {
 		_ = l.conn.Close()
 	}
@@ -293,7 +335,8 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 		}
 		conn = tc
 	}
-	l := &lane{conn: conn, br: bufio.NewReaderSize(conn, 64<<10)}
+	m := &meteredConn{Conn: conn}
+	l := &lane{conn: conn, meter: m, br: bufio.NewReaderSize(m, 64<<10)}
 	if t.cfg.Auth != nil {
 		if err := t.authenticate(ctx, l, host, cbt); err != nil {
 			_ = conn.Close()
@@ -309,6 +352,13 @@ func (t *Transport) authenticate(ctx context.Context, l *lane, host string, cbt 
 	hs, err := t.cfg.Auth.Start(ctx, host, cbt)
 	if err != nil {
 		return err
+	}
+	if c, ok := hs.(interface{ Close() }); ok {
+		defer func() {
+			if !hs.Done() {
+				c.Close()
+			}
+		}()
 	}
 	scheme := t.cfg.Auth.Scheme()
 	var in []byte
@@ -389,7 +439,17 @@ func (t *Transport) send(ctx context.Context, l *lane, msg []byte) ([]byte, erro
 			return nil, errors.New("wsman: encrypted answer on an unsealed connection")
 		}
 		if rbody, err = openBody(l.sealer, rbody); err != nil {
+			l.closing = true
 			return nil, err
+		}
+	} else if l.sealer != nil {
+		// The server did not decrypt our message (HTTP.sys refused it, or
+		// someone else answered): its sequence numbers no longer match
+		// ours, so the connection is not used again, and a plain success
+		// is not believed.
+		l.closing = true
+		if resp.StatusCode == http.StatusOK {
+			return nil, errors.New("wsman: unencrypted answer on an encrypted connection")
 		}
 	}
 	switch resp.StatusCode {
@@ -409,7 +469,13 @@ func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, bod
 		_ = l.conn.SetDeadline(time.Time{})
 	}
 	stop := context.AfterFunc(ctx, func() { _ = l.conn.SetDeadline(time.Unix(1, 0)) })
-	defer stop()
+	defer func() {
+		if !stop() {
+			// The cancellation may set its past deadline after this
+			// request ended: the connection cannot be trusted again.
+			l.closing = true
+		}
+	}()
 
 	req := &http.Request{
 		Method:        http.MethodPost,
@@ -430,11 +496,17 @@ func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, bod
 	hdr.Set("User-Agent", "go-psrp")
 	hdr.Set("Connection", "Keep-Alive")
 	hdr.Set("Content-Length", strconv.Itoa(len(body)))
+	l.meter.read = 0
 	if err := req.Write(l.conn); err != nil {
 		return nil, nil, wrapCtx(ctx, err)
 	}
-	resp, err := http.ReadResponse(l.br, req)
+	l.meter.headerLeft, l.meter.limitOn = maxHeaderBytes, true
+	resp, err := readResponse(l.br, req)
+	l.meter.limitOn = false
 	if err != nil {
+		if errors.Is(err, errHeaderTooLarge) {
+			return nil, nil, fmt.Errorf("wsman: %w", err)
+		}
 		return nil, nil, wrapCtx(ctx, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -449,6 +521,21 @@ func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, bod
 		l.closing = true
 	}
 	return resp, rbody, nil
+}
+
+// readResponse skips informational (1xx) answers.
+func readResponse(br *bufio.Reader, req *http.Request) (*http.Response, error) {
+	for range 10 {
+		resp, err := http.ReadResponse(br, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 200 || resp.StatusCode == http.StatusSwitchingProtocols {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+	}
+	return nil, errors.New("too many informational answers")
 }
 
 func wrapCtx(ctx context.Context, err error) error {

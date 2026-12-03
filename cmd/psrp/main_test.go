@@ -111,3 +111,20 @@ func TestConfigCredSSPKerberos(t *testing.T) {
 		}
 	}
 }
+
+func TestPrintCyclicOutput(t *testing.T) {
+	v, err := clixml.Unmarshal([]byte(`<Obj RefId="0"><MS><S N="n">me</S><Ref N="self" RefId="0" /></MS></Obj>`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := json.Marshal(plain(v)); err != nil || !strings.Contains(string(b), "circular") {
+		t.Fatalf("%s %v", b, err)
+	}
+	var out bytes.Buffer
+	printOutput(&out, v, false)
+	if !strings.Contains(out.String(), "me") {
+		t.Fatalf("%q", out.String())
+	}
+	l, _ := clixml.Unmarshal([]byte(`<Obj RefId="0"><LST><S>a</S><Ref RefId="0" /></LST></Obj>`), nil)
+	_ = short(l)
+}
