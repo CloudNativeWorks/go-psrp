@@ -41,10 +41,12 @@ type fakeServer struct {
 	cipher  *sessionCipher
 	key     []byte
 	// neverOpen leaves the pool short of the Opened state.
-	neverOpen bool
-	requests  []string // actions in order
-	signals   []string
-	deleted   bool
+	neverOpen    bool
+	maxRunspaces int32
+	resets       int
+	requests     []string // actions in order
+	signals      []string
+	deleted      bool
 	// perReceive caps the stream elements of one Receive answer.
 	perReceive   int
 	disconnected bool
@@ -71,7 +73,7 @@ type fakeCmd struct {
 }
 
 func newFakeServer(t *testing.T) (*fakeServer, Config) {
-	f := &fakeServer{t: t, cmds: map[string]*fakeCmd{}, perReceive: 3, attached: map[string]bool{}}
+	f := &fakeServer{t: t, cmds: map[string]*fakeCmd{}, perReceive: 3, attached: map[string]bool{}, maxRunspaces: 1}
 	f.frag.MaxSize = 100000
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
@@ -226,8 +228,11 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			msgs, _ := f.poolDef.Feed(raw)
 			for _, raw := range msgs {
 				m, _ := psrpmsg.Unmarshal(raw)
-				if m.Type == psrpmsg.PublicKey {
+				switch m.Type {
+				case psrpmsg.PublicKey:
 					f.answerPublicKey(m.Data)
+				case psrpmsg.SetMaxRunspaces, psrpmsg.SetMinRunspaces, psrpmsg.GetAvailableRunspaces, psrpmsg.ResetRunspaceState:
+					f.poolCall(m)
 				}
 			}
 		}
@@ -408,6 +413,9 @@ func (f *fakeServer) run(c *fakeCmd) {
 		f.ensureKey()
 		f.queue(c, psrpmsg.PipelineOutput, f.encode(clixml.SecureString(c.args[0].(string))))
 		f.finish(c, ok)
+	case "Raise-Event":
+		f.queuePool(psrpmsg.UserEvent, `<Obj RefId="0"><MS><I32 N="PSEventArgs.EventIdentifier">1</I32><S N="PSEventArgs.SourceIdentifier">Fake.Source</S><DT N="PSEventArgs.TimeGenerated">2026-12-03T10:00:00Z</DT><Nil N="PSEventArgs.Sender" /><Nil N="PSEventArgs.SourceArgs" /><S N="PSEventArgs.MessageData">`+c.args[0].(string)+`</S><S N="PSEventArgs.ComputerName">fake</S></MS></Obj>`)
+		f.finish(c, ok)
 	case "No-State":
 		// Done without a final pipeline state.
 		f.queue(c, psrpmsg.PipelineOutput, f.encode("partial"))
@@ -472,6 +480,36 @@ func (f *fakeServer) answerPublicKey(data []byte) {
 	slices.Reverse(enc)
 	simple := append([]byte{1, 2, 0, 0, 0x10, 0x66, 0, 0, 0, 0xa4, 0, 0}, enc...)
 	f.queuePool(psrpmsg.EncryptedSessionKey, `<Obj RefId="0"><MS><S N="EncryptedSessionKey">`+base64.StdEncoding.EncodeToString(simple)+`</S></MS></Obj>`)
+}
+
+// poolCall answers a call-id pool message like the server: the maximum
+// may not drop below the minimum (1 here), the minimum not exceed the
+// maximum.
+func (f *fakeServer) poolCall(m *psrpmsg.Message) {
+	o := f.decode(m.Data).(*clixml.Object)
+	ci, ok := o.Property("ci")
+	if !ok {
+		ci, _ = o.Property("CI")
+	}
+	var answer string
+	switch m.Type {
+	case psrpmsg.SetMaxRunspaces:
+		n, _ := o.Property("MaxRunspaces")
+		v := n.(int32) >= 1
+		if v {
+			f.maxRunspaces = n.(int32)
+		}
+		answer = fmt.Sprintf(`<B N="SetMinMaxRunspacesResponse">%t</B>`, v)
+	case psrpmsg.SetMinRunspaces:
+		n, _ := o.Property("MinRunspaces")
+		answer = fmt.Sprintf(`<B N="SetMinMaxRunspacesResponse">%t</B>`, n.(int32) <= f.maxRunspaces)
+	case psrpmsg.GetAvailableRunspaces:
+		answer = fmt.Sprintf(`<I64 N="SetMinMaxRunspacesResponse">%d</I64>`, f.maxRunspaces)
+	case psrpmsg.ResetRunspaceState:
+		f.resets++
+		answer = `<B N="SetMinMaxRunspacesResponse">true</B>`
+	}
+	f.queuePool(psrpmsg.RunspaceAvailability, fmt.Sprintf(`<Obj RefId="0"><MS>%s<I64 N="ci">%d</I64></MS></Obj>`, answer, ci.(int64)))
 }
 
 // ensureKey makes the session key the first time one is needed, as

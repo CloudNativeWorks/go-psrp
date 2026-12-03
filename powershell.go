@@ -28,11 +28,12 @@ type arg struct {
 }
 
 type command struct {
-	text               string
-	isScript           bool
-	useLocalScope      *bool
-	args               []arg
-	mergeErrorToOutput bool
+	text           string
+	isScript       bool
+	useLocalScope  *bool
+	args           []arg
+	merge          map[Stream]bool // streams sent to the output
+	endOfStatement bool
 }
 
 // PowerShell builds one pipeline: one or more commands whose output
@@ -42,6 +43,7 @@ type PowerShell struct {
 	cmds         []*command
 	err          error
 	addToHistory bool
+	streamInput  bool // input is written after the start (Pipeline.Write)
 	special      *specialStart
 }
 
@@ -106,9 +108,63 @@ func (ps *PowerShell) AddArgument(value any) *PowerShell {
 
 // MergeErrorToOutput sends the last command's errors to the output stream.
 func (ps *PowerShell) MergeErrorToOutput() *PowerShell {
-	if c := ps.last("MergeErrorToOutput"); c != nil {
-		c.mergeErrorToOutput = true
+	return ps.MergeToOutput(StreamError)
+}
+
+// MergeToOutput sends the given streams of the last command (error,
+// warning, verbose, debug, information) to its output, like PowerShell's
+// 2>&1, 3>&1 and so on: their records then come as output events, in
+// order with the rest.
+func (ps *PowerShell) MergeToOutput(streams ...Stream) *PowerShell {
+	c := ps.last("MergeToOutput")
+	if c == nil {
+		return ps
 	}
+	for _, s := range streams {
+		switch s {
+		case StreamError, StreamWarning, StreamVerbose, StreamDebug, StreamInformation:
+			if c.merge == nil {
+				c.merge = map[Stream]bool{}
+			}
+			c.merge[s] = true
+		default:
+			ps.err = errors.Join(ps.err, fmt.Errorf("psrp: the %s stream cannot be merged", s))
+		}
+	}
+	return ps
+}
+
+// MergeAllToOutput sends every stream of the last command that can be
+// merged to its output (*>&1).
+func (ps *PowerShell) MergeAllToOutput() *PowerShell {
+	return ps.MergeToOutput(StreamError, StreamWarning, StreamVerbose, StreamDebug, StreamInformation)
+}
+
+// UseLocalScope runs the last command in a new scope (true) or in the
+// session's (false, like dot-sourcing). Left unset, a script's variables
+// stay in the session (measured on Windows PowerShell 5.1).
+func (ps *PowerShell) UseLocalScope(local bool) *PowerShell {
+	if c := ps.last("UseLocalScope"); c != nil {
+		c.useLocalScope = &local
+	}
+	return ps
+}
+
+// AddStatement ends the current statement: the next command starts a new
+// pipeline that does not receive the previous one's output, like ";" in
+// PowerShell. Several statements run in one round trip, and also on
+// endpoints that refuse scripts (JEA).
+func (ps *PowerShell) AddStatement() *PowerShell {
+	if c := ps.last("AddStatement"); c != nil {
+		c.endOfStatement = true
+	}
+	return ps
+}
+
+// AddToHistory adds the pipeline to the session's command history
+// (Get-History).
+func (ps *PowerShell) AddToHistory() *PowerShell {
+	ps.addToHistory = true
 	return ps
 }
 
@@ -236,7 +292,58 @@ func (ps *PowerShell) Start(ctx context.Context, input ...any) (*Pipeline, error
 	if err != nil {
 		return nil, err
 	}
-	return &Pipeline{pool: p, cmdID: cmdID}, nil
+	return &Pipeline{pool: p, cmdID: cmdID, pid: pid, inputOpen: ps.streamInput}, nil
+}
+
+// StartWithInput starts the pipeline with its input left open: send
+// values with the Pipeline's Write while it runs, and end the input with
+// CloseInput (the pipeline waits for it). Read the records concurrently
+// with Events or Wait.
+func (ps *PowerShell) StartWithInput(ctx context.Context) (*Pipeline, error) {
+	ps.streamInput = true
+	return ps.Start(ctx)
+}
+
+// InvokeStream runs the pipeline with input from a sequence, sent while
+// the pipeline runs, so that the input never has to be in memory at
+// once. It collects the streams like Invoke.
+func (ps *PowerShell) InvokeStream(ctx context.Context, input iter.Seq[any]) (*Result, error) {
+	pl, err := ps.StartWithInput(ctx)
+	if err != nil {
+		return nil, err
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	werr := make(chan error, 1)
+	go func() {
+		// Values go out in batches of about one fragment: one Send per
+		// value would cost a round trip each.
+		var err error
+		var batch []any
+		size := 0
+		for v := range input {
+			batch = append(batch, v)
+			if size += valueSize(v); size >= pl.pool.frag.MaxSize || len(batch) >= 1000 {
+				if err = pl.Write(wctx, batch...); err != nil {
+					break
+				}
+				batch, size = batch[:0], 0
+			}
+		}
+		if err == nil {
+			err = pl.input(wctx, batch, true)
+		}
+		if err != nil {
+			_ = pl.Stop(context.WithoutCancel(ctx))
+		}
+		werr <- err
+	}()
+	res, err := pl.Wait(ctx)
+	cancel()
+	if e := <-werr; e != nil && err == nil && !errors.Is(e, context.Canceled) {
+		err = fmt.Errorf("psrp: pipeline input: %w", e)
+	}
+	return res, err
 }
 
 func (ps *PowerShell) validate() error {
@@ -251,9 +358,12 @@ func (ps *PowerShell) validate() error {
 
 func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (string, error) {
 	p := ps.pool
-	typ, obj := psrpmsg.CreatePipeline, createPipeline(ps.cmds, len(input) == 0, ps.addToHistory, p.cfg.HostUI != nil, p.rawState(ctx))
+	var typ uint32
+	var obj *clixml.Object
 	if ps.special != nil {
 		typ, obj = ps.special.typ, ps.special.obj
+	} else {
+		typ, obj = psrpmsg.CreatePipeline, createPipeline(ps.cmds, len(input) == 0 && !ps.streamInput, ps.addToHistory, p.cfg.ApartmentState, p.cfg.HostUI != nil, p.rawState(ctx))
 	}
 	data, err := p.marshal(obj)
 	if err != nil {
@@ -267,7 +377,7 @@ func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (
 		}
 		msgs = append(msgs, p.message(psrpmsg.PipelineInput, pid, d))
 	}
-	if len(input) > 0 {
+	if len(input) > 0 && !ps.streamInput {
 		msgs = append(msgs, p.message(psrpmsg.EndOfPipelineInput, pid, nil))
 	}
 	p.mu.Lock()
@@ -373,6 +483,17 @@ func (p *RunspacePool) decode(ctx context.Context, m *psrpmsg.Message) (*Event, 
 		}
 		return nil, nil, nil
 	}
+}
+
+// valueSize guesses the serialized size of an input value for batching.
+func valueSize(v any) int {
+	switch x := v.(type) {
+	case string:
+		return len(x) + 16
+	case []byte:
+		return len(x)*4/3 + 16
+	}
+	return 256
 }
 
 func containsSecure(v any) bool {

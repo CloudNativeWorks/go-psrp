@@ -57,7 +57,9 @@ type Client struct {
 	MaxEnvelopeSize int
 	// OperationTimeout is the server-side wait of a Receive.
 	OperationTimeout time.Duration
-	Locale           string
+	// Locale is the language of the server's messages and DataLocale the
+	// culture for formatting (defaults "en-US" and Locale).
+	Locale, DataLocale string
 
 	sessionID string
 }
@@ -126,6 +128,10 @@ func (c *Client) envelopeFor(resourceURI, action, messageID string, options []Op
 	if locale == "" {
 		locale = "en-US"
 	}
+	dataLocale := c.DataLocale
+	if dataLocale == "" {
+		dataLocale = locale
+	}
 	timeout := c.OperationTimeout
 	if timeout <= 0 {
 		timeout = 20 * time.Second
@@ -133,7 +139,7 @@ func (c *Client) envelopeFor(resourceURI, action, messageID string, options []Op
 	var b strings.Builder
 	b.WriteString(`<s:Envelope ` + envelopeNS + `><s:Header>`)
 	b.WriteString(`<wsa:Action s:mustUnderstand="true">` + action + `</wsa:Action>`)
-	b.WriteString(`<wsmv:DataLocale s:mustUnderstand="false" xml:lang="` + esc(locale) + `" />`)
+	b.WriteString(`<wsmv:DataLocale s:mustUnderstand="false" xml:lang="` + esc(dataLocale) + `" />`)
 	b.WriteString(`<wsman:Locale s:mustUnderstand="false" xml:lang="` + esc(locale) + `" />`)
 	b.WriteString(`<wsman:MaxEnvelopeSize s:mustUnderstand="true">` + strconv.Itoa(c.MaxEnvelopeSize) + `</wsman:MaxEnvelopeSize>`)
 	b.WriteString(`<wsa:MessageID>uuid:` + messageID + `</wsa:MessageID>`)

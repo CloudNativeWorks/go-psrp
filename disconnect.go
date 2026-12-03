@@ -44,6 +44,7 @@ func (p *RunspacePool) Disconnect(ctx context.Context, idleTimeout time.Duration
 		return nil
 	}
 	p.setDisconnected(true) // readers that fail from now on report ErrDisconnected
+	p.stopPump()
 	rctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
 	defer cancel()
 	if err := p.ws.Disconnect(rctx, p.shellID, idleTimeout); err != nil {

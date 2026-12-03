@@ -52,6 +52,9 @@ type RunspacePool struct {
 	disconnected bool
 	newClient    bool // connected with Connect: pipelines must be attached
 
+	ps         poolState
+	poolDefrag psrpmsg.Defragmenter // the pool stream, read by pump
+
 	// ProtocolVersion is the PSRP version the server announced.
 	ProtocolVersion string
 	// PSVersionTable is the server's $PSVersionTable (nil if not sent).
@@ -118,6 +121,8 @@ func newPool(cfg Config) (*RunspacePool, error) {
 			ResourceURI:      cfg.resourceURI(),
 			MaxEnvelopeSize:  envelopeV20,
 			OperationTimeout: cfg.OperationTimeout,
+			Locale:           cfg.Locale,
+			DataLocale:       cfg.DataLocale,
 		},
 	}
 	p.frag.MaxSize = p.fragmentSizeFor(envelopeV20)
@@ -162,7 +167,7 @@ func (p *RunspacePool) open(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.OpenTimeout)
 	defer cancel()
 	capData, _ := p.marshal(sessionCapability())
-	initData, err := p.marshal(initRunspacePool(int32(p.cfg.MinRunspaces), int32(p.cfg.MaxRunspaces), p.cfg.HostUI != nil, p.rawState(ctx)))
+	initData, err := p.marshal(initRunspacePool(&p.cfg, p.cfg.HostUI != nil, p.rawState(ctx)))
 	if err != nil {
 		return err
 	}
@@ -254,7 +259,14 @@ func (p *RunspacePool) poolMessage(m *psrpmsg.Message) (done bool, err error) {
 	case psrpmsg.EncryptedSessionKey:
 		return false, p.acceptSessionKey(o.String("EncryptedSessionKey"))
 	case psrpmsg.PublicKeyRequest:
+		// Measured on Windows PowerShell 5.1: the server encrypts
+		// SecureString output with a key of its own instead of asking;
+		// decode then runs the exchange.
 		p.log.Debug("server asked for the public key")
+	case psrpmsg.RunspaceAvailability:
+		p.availability(o)
+	case psrpmsg.UserEvent:
+		p.queueEvent(newUserEvent(o))
 	default:
 		p.log.Debug("runspace pool message ignored", "type", fmt.Sprintf("%#x", m.Type))
 	}
@@ -350,31 +362,15 @@ func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
 			return fmt.Errorf("psrp: key exchange: %w", err)
 		}
 	}
-	var defrag psrpmsg.Defragmenter
-	deadline := time.Now().Add(2 * time.Minute)
-	for time.Now().Before(deadline) {
-		msgs, _, err := p.receive(ctx, "", &defrag)
-		if err != nil {
-			return fmt.Errorf("psrp: key exchange: %w", err)
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := p.waitPool(wctx, func() bool { return p.keyExchanged }); err != nil {
+		if ctx.Err() == nil && wctx.Err() != nil {
+			return errors.New("psrp: key exchange: no session key from the server")
 		}
-		for _, m := range msgs {
-			if _, err := p.poolMessage(m); err != nil {
-				if errors.Is(err, errStaleSessionKey) {
-					// The answer to an exchange that was given up on.
-					p.log.Debug("stale session key answer skipped", "err", err)
-					continue
-				}
-				return err
-			}
-		}
-		p.mu.Lock()
-		done := p.keyExchanged
-		p.mu.Unlock()
-		if done {
-			return nil
-		}
+		return fmt.Errorf("psrp: key exchange: %w", err)
 	}
-	return errors.New("psrp: key exchange: no session key from the server")
+	return nil
 }
 
 // Close closes the runspace pool on the server and the connections. A
@@ -389,6 +385,7 @@ func (p *RunspacePool) Close(ctx context.Context) error {
 	p.closed = true
 	disconnected := p.disconnected
 	p.mu.Unlock()
+	p.stopPump()
 	defer func() { _ = p.tr.Close() }()
 	if p.shellID == "" || disconnected {
 		return nil

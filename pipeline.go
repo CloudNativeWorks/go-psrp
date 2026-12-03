@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"sync"
 
+	"github.com/CloudNativeWorks/go-psrp/clixml"
 	"github.com/CloudNativeWorks/go-psrp/internal/psrpmsg"
 	"github.com/CloudNativeWorks/go-psrp/internal/wsman"
 )
@@ -19,7 +21,11 @@ var ErrDisconnected = errors.New("psrp: the runspace pool is disconnected")
 type Pipeline struct {
 	pool   *RunspacePool
 	cmdID  string
+	pid    clixml.GUID
 	attach bool // a new client must connect to the command first
+
+	inMu      sync.Mutex
+	inputOpen bool // started with StartWithInput and not closed yet
 
 	mu       sync.Mutex
 	defrag   psrpmsg.Defragmenter
@@ -34,6 +40,55 @@ func (pl *Pipeline) ID() string { return pl.cmdID }
 // PowerShell.Invoke.
 func (pl *Pipeline) Wait(ctx context.Context) (*Result, error) {
 	return collect(pl.Events(ctx))
+}
+
+// Write sends input values to a pipeline started with StartWithInput;
+// the pipeline reads them while it runs. Values are sent in order, also
+// from several goroutines.
+func (pl *Pipeline) Write(ctx context.Context, values ...any) error {
+	return pl.input(ctx, values, false)
+}
+
+// CloseInput ends the input of a pipeline started with StartWithInput.
+func (pl *Pipeline) CloseInput(ctx context.Context) error {
+	return pl.input(ctx, nil, true)
+}
+
+func (pl *Pipeline) input(ctx context.Context, values []any, end bool) error {
+	pl.inMu.Lock()
+	defer pl.inMu.Unlock()
+	if !pl.inputOpen {
+		return errors.New("psrp: the pipeline's input is not open (start it with StartWithInput)")
+	}
+	p := pl.pool
+	if slices.ContainsFunc(values, containsSecure) {
+		if err := p.ExchangeKeys(ctx); err != nil {
+			return err
+		}
+	}
+	var msgs [][]byte
+	for _, v := range values {
+		d, err := p.marshal(v)
+		if err != nil {
+			return err
+		}
+		msgs = append(msgs, p.message(psrpmsg.PipelineInput, pl.pid, d))
+	}
+	if end {
+		msgs = append(msgs, p.message(psrpmsg.EndOfPipelineInput, pl.pid, nil))
+	}
+	p.mu.Lock()
+	blobs := p.frag.Pack(msgs...)
+	p.mu.Unlock()
+	for _, b := range blobs {
+		if err := p.send(ctx, pl.cmdID, "stdin", b); err != nil {
+			return fmt.Errorf("psrp: pipeline input: %w", err)
+		}
+	}
+	if end {
+		pl.inputOpen = false
+	}
+	return nil
 }
 
 // Stop asks the server to stop the pipeline; its reader then ends with

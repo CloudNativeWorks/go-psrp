@@ -145,12 +145,47 @@ type Config struct {
 	// (default 1 and 1). With MaxRunspaces n, n pipelines run at the same
 	// time; more wait on the server for a free runspace.
 	MinRunspaces, MaxRunspaces int
+	// ApartmentState is the COM apartment of the pool's threads (default
+	// unknown, which the server reads as MTA); some COM objects need STA.
+	// STA needs threads of the pool's own: with ThreadDefault the pool
+	// asks for ThreadReuseThread.
+	ApartmentState ApartmentState
+	// ThreadOptions says how the server creates threads for pipelines.
+	ThreadOptions ThreadOptions
+	// ApplicationArguments reach the session as
+	// $PSSenderInfo.ApplicationArguments (values must be primitives).
+	ApplicationArguments map[string]any
+	// Locale is the language of the server's messages and DataLocale the
+	// culture for formatting numbers and dates (default "en-US"; DataLocale
+	// defaults to Locale), e.g. "tr-TR".
+	Locale, DataLocale string
+
 	// HostUI answers Read-Host, prompts and Get-Credential; nil tells the
 	// server there is no host, so such commands fail instead of waiting.
 	HostUI HostUI
 
 	Logger *slog.Logger
 }
+
+// ApartmentState is the COM threading model of a runspace's threads.
+type ApartmentState int32
+
+const (
+	// ApartmentUnknown (the default) leaves it to the server (MTA).
+	ApartmentUnknown ApartmentState = iota
+	ApartmentSTA
+	ApartmentMTA
+)
+
+// ThreadOptions says how a runspace pool creates threads for pipelines.
+type ThreadOptions int32
+
+const (
+	ThreadDefault          ThreadOptions = 0
+	ThreadUseNewThread     ThreadOptions = 1
+	ThreadReuseThread      ThreadOptions = 2
+	ThreadUseCurrentThread ThreadOptions = 3
+)
 
 // KerberosConfig configures AuthKerberos. Nothing is read from krb5.conf.
 type KerberosConfig struct {

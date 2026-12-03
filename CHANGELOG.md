@@ -21,6 +21,17 @@ may change the API.
   encrypts it with a session key before any key exchange, and the client
   now runs the exchange, which hands out that key.
 
+- `AddStatement` (several statements in one pipeline), `MergeToOutput`
+  and `MergeAllToOutput`, `UseLocalScope`, `AddToHistory`.
+- Streaming pipeline input: `StartWithInput` + `Pipeline.Write` /
+  `CloseInput`, and `InvokeStream` from an `iter.Seq`.
+- `SetMaxRunspaces`, `SetMinRunspaces`, `AvailableRunspaces`,
+  `ResetRunspaceState`, and `UserEvents` for forwarded events (after a
+  reset, Windows PowerShell 5.1 no longer forwards them, measured).
+- `Config.ApartmentState` (STA asks for threads of the pool's own),
+  `ThreadOptions`, `ApplicationArguments`, `Locale`, `DataLocale`.
+- `clixml.PSCredential`.
+
 Fixed (found by a review of the whole library):
 
 - Malformed answers no longer crash the process: a short Kerberos wrap

@@ -39,7 +39,10 @@ res, err := pool.PowerShell().
 ## Features
 
 - Runspace pools, pipelines of commands, named and positional parameters,
-  switches, pipeline input, `AddScript` for full-language endpoints.
+  switches, pipeline input (all at once or streamed while the pipeline
+  runs), several statements in one pipeline (`AddStatement`), stream
+  merging (`MergeToOutput`, `MergeAllToOutput`), `AddScript` for
+  full-language endpoints.
 - All PowerShell streams: output, error, warning, verbose, debug,
   information and progress, collected (`Invoke`) or streamed as they
   arrive (`Events`, an `iter.Seq2`).
@@ -76,7 +79,15 @@ res, err := pool.PowerShell().
   `Connect`), with pipelines started in the background (`Start`).
 - Connections are reused, each with its own authentication context;
   several pipelines can run on one pool at the same time
-  (`Config.MaxRunspaces` sets how many the server runs at once).
+  (`Config.MaxRunspaces` sets how many the server runs at once, and
+  `SetMaxRunspaces` / `SetMinRunspaces` / `AvailableRunspaces` change and
+  read it later). `ResetRunspaceState` clears a pool's state between jobs.
+- Events the session forwards (`Register-EngineEvent -Forward`) arrive
+  through `UserEvents`.
+- Session options: `ApartmentState` (STA for COM), `ThreadOptions`,
+  `ApplicationArguments` (`$PSSenderInfo.ApplicationArguments`) and
+  `Locale` / `DataLocale` (the server's message language and number and
+  date formats).
 - No cgo, no external tools.
 
 ## Installation
@@ -203,6 +214,45 @@ for ev, err := range pool.PowerShell().AddCommand("Get-ChildItem").AddParameter(
 		log.Println(ev.Value.(*psrp.InformationalRecord).Message)
 	}
 }
+```
+
+### Several statements, merged streams
+
+```go
+res, err := pool.PowerShell().
+	AddCommand("Stop-Service").AddParameter("Name", "W3SVC").AddStatement().
+	AddCommand("Start-Service").AddParameter("Name", "W3SVC").AddStatement().
+	AddCommand("Get-Service").AddParameter("Name", "W3SVC").MergeAllToOutput().
+	Invoke(ctx)
+```
+
+Each statement is a pipeline of its own (like `;`), all in one round
+trip, and also on JEA endpoints, which refuse scripts. `MergeToOutput`
+sends chosen streams of a command to its output (`2>&1`, `3>&1`, ...):
+their records then arrive in order with the output, as `*clixml.Object`.
+
+### Streaming input
+
+`Invoke(ctx, input...)` sends all input before the pipeline starts.
+For large or open-ended input, write it while the pipeline runs:
+
+```go
+pl, err := pool.PowerShell().AddCommand("Out-File").AddParameter("FilePath", `C:\logs\x.txt`).StartWithInput(ctx)
+for line := range lines {
+	if err := pl.Write(ctx, line); err != nil { ... }
+}
+err = pl.CloseInput(ctx)
+res, err := pl.Wait(ctx)
+```
+
+`InvokeStream(ctx, seq)` does the same from an `iter.Seq[any]`, sending
+the values in batches.
+
+### Credentials as parameters
+
+```go
+cred := clixml.PSCredential(`CORP\svc-backup`, clixml.SecureString(password))
+pool.PowerShell().AddCommand("New-PSDrive").AddParameter("Credential", cred). ...
 ```
 
 ### What an endpoint offers

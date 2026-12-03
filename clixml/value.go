@@ -207,3 +207,15 @@ type Cipher interface {
 	Encrypt(plain []byte) ([]byte, error)
 	Decrypt(cipher []byte) ([]byte, error)
 }
+
+// PSCredential returns a System.Management.Automation.PSCredential, for
+// parameters such as -Credential. The password is a SecureString, so the
+// pool exchanges keys before sending it.
+func PSCredential(userName string, password SecureString) *Object {
+	return &Object{
+		TypeNames:   []string{"System.Management.Automation.PSCredential", "System.Object"},
+		ToString:    "System.Management.Automation.PSCredential",
+		HasToString: true,
+		Adapted:     []Property{{Name: "UserName", Value: userName}, {Name: "Password", Value: password}},
+	}
+}
