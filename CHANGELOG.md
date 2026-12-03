@@ -4,7 +4,7 @@ All notable changes are listed here. The project follows
 [semantic versioning](https://semver.org); before 1.0 minor versions
 may change the API.
 
-## Unreleased
+## v0.2.0 — 2026-12-03
 
 - `AuthCredSSP`: CredSSP (NTLM inside TLS, the server's TLS key bound
   to the authentication, the password delegated), so commands can reach
