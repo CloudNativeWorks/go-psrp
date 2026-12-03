@@ -21,6 +21,8 @@ are skipped otherwise:
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM over HTTP and HTTPS, host callbacks, large data, concurrency |
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos (use `GODEBUG=netdns=go` on macOS for `/etc/hosts` names) |
 | `GOPSRP_JEA_ENDPOINT` | JEA, see [testdata/jea](testdata/jea/README.md) |
+| `GOPSRP_CREDSSP_SHARE` | CredSSP and the second hop (CredSSP allowed on the server) |
+| `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate authentication |
 
 Use a test machine: the live tests create and remove temporary files.
 

@@ -35,6 +35,7 @@ import (
 
 type options struct {
 	host, user, auth, endpoint, realm, kdc, caFile, script string
+	certFile, keyFile                                      string
 	port                                                   int
 	tls, insecure, list, asJSON, noHost                    bool
 	timeout                                                time.Duration
@@ -60,7 +61,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&o.insecure, "insecure", false, "do not verify the server certificate")
 	fs.StringVar(&o.caFile, "ca", "", "PEM file with the CA that issued the server certificate")
 	fs.StringVar(&o.user, "user", os.Getenv("PSRP_USER"), `user: "DOMAIN\user", "user@REALM" or a local user (default $PSRP_USER)`)
-	fs.StringVar(&o.auth, "auth", "ntlm", "ntlm, kerberos or basic")
+	fs.StringVar(&o.auth, "auth", "ntlm", "ntlm, kerberos, basic, credssp or certificate")
+	fs.StringVar(&o.certFile, "cert", "", "client certificate PEM file (-auth certificate)")
+	fs.StringVar(&o.keyFile, "key", "", "its private key PEM file (-auth certificate)")
 	fs.StringVar(&o.realm, "realm", "", "Kerberos realm (default from -user)")
 	fs.StringVar(&o.kdc, "kdc", "", "Kerberos KDC host[:port] (default from DNS)")
 	fs.StringVar(&o.endpoint, "endpoint", "", "session configuration, e.g. a JEA endpoint")
@@ -201,6 +204,13 @@ func config(o options, stdin io.Reader, stderr io.Writer) (psrp.Config, error) {
 		}
 	case "basic":
 		cfg.Auth = psrp.AuthBasic
+	case "credssp":
+		cfg.Auth = psrp.AuthCredSSP
+	case "certificate":
+		cfg.Auth = psrp.AuthCertificate
+		if !o.tls || o.certFile == "" || o.keyFile == "" {
+			return cfg, errors.New("-auth certificate needs -tls, -cert and -key")
+		}
 	default:
 		return cfg, fmt.Errorf("unknown -auth %q", o.auth)
 	}
@@ -216,7 +226,17 @@ func config(o options, stdin io.Reader, stderr io.Writer) (psrp.Config, error) {
 				return cfg, fmt.Errorf("%s holds no PEM certificate", o.caFile)
 			}
 		}
+		if o.certFile != "" {
+			pair, err := tls.LoadX509KeyPair(o.certFile, o.keyFile)
+			if err != nil {
+				return cfg, err
+			}
+			tc.Certificates = []tls.Certificate{pair}
+		}
 		cfg.TLSConfig = tc
+	}
+	if cfg.Auth == psrp.AuthCertificate {
+		return cfg, nil
 	}
 	if cfg.Username == "" {
 		return cfg, errors.New("-user (or PSRP_USER) is required")

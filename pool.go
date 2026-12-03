@@ -117,7 +117,7 @@ func newPool(cfg Config) (*RunspacePool, error) {
 			OperationTimeout: cfg.OperationTimeout,
 		},
 	}
-	p.frag.MaxSize = fragmentSize(envelopeV20)
+	p.frag.MaxSize = p.fragmentSizeFor(envelopeV20)
 	return p, nil
 }
 
@@ -126,6 +126,17 @@ func newPool(cfg Config) (*RunspacePool, error) {
 func fragmentSize(envelope int) int {
 	const overhead = 4096
 	return (envelope - overhead) / 4 * 3
+}
+
+// fragmentSizeFor is fragmentSize for this pool's connection. CredSSP
+// message encryption wraps every 16 KiB of the message in its own MIME
+// part and TLS record (about 220 bytes each), which counts against the
+// envelope size too.
+func (p *RunspacePool) fragmentSizeFor(envelope int) int {
+	if p.cfg.Auth == AuthCredSSP && !p.cfg.UseTLS && p.cfg.Encryption != EncryptNever {
+		envelope -= envelope / 16384 * 256
+	}
+	return fragmentSize(envelope)
 }
 
 func (p *RunspacePool) message(typ uint32, pid clixml.GUID, data []byte) []byte {
@@ -206,7 +217,7 @@ func (p *RunspacePool) poolMessage(m *psrpmsg.Message) (done bool, err error) {
 			if versionAtLeast(p.ProtocolVersion, 2, 2) {
 				p.ws.MaxEnvelopeSize = envelopeV22
 				p.mu.Lock()
-				p.frag.MaxSize = fragmentSize(envelopeV22)
+				p.frag.MaxSize = p.fragmentSizeFor(envelopeV22)
 				p.mu.Unlock()
 			}
 		}

@@ -51,6 +51,18 @@ const (
 	// AuthBasic sends the password in every request; use it over HTTPS
 	// with a local account only.
 	AuthBasic
+	// AuthCertificate authenticates with the TLS client certificate in
+	// TLSConfig (Certificates or GetClientCertificate); HTTPS only. The
+	// server maps the certificate to a local account
+	// (WSMan:\localhost\ClientCertificate). Username and Password are
+	// not used.
+	AuthCertificate
+	// AuthCredSSP authenticates with CredSSP (NTLM inside TLS) and hands
+	// the password to the server, so that commands can use it to reach
+	// other machines (the "second hop"). The server must allow it
+	// (Enable-WSManCredSSP -Role Server); only use it with servers you
+	// trust with the password.
+	AuthCredSSP
 )
 
 func (a AuthMethod) String() string {
@@ -61,6 +73,10 @@ func (a AuthMethod) String() string {
 		return "kerberos"
 	case AuthBasic:
 		return "basic"
+	case AuthCertificate:
+		return "certificate"
+	case AuthCredSSP:
+		return "credssp"
 	}
 	return "auth(" + strconv.Itoa(int(a)) + ")"
 }
@@ -200,6 +216,10 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 		tc.Auth = k
 	case AuthBasic:
 		tc.BasicUser, tc.BasicPassword = c.Username, c.Password
+	case AuthCertificate:
+		tc.Certificate = true
+	case AuthCredSSP:
+		tc.Auth = &transport.CredSSP{User: c.Username, Password: c.Password}
 	default:
 		return nil, nil, fmt.Errorf("psrp: unknown auth method %v", c.Auth)
 	}

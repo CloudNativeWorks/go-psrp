@@ -48,7 +48,10 @@ type Config struct {
 	Auth Authenticator
 	// Basic credentials (HTTPS only unless EncryptNever).
 	BasicUser, BasicPassword string
-	Encryption               Encryption
+	// Certificate authenticates with the TLS client certificate in TLS
+	// (HTTPS only).
+	Certificate bool
+	Encryption  Encryption
 	// DialTimeout bounds TCP connect plus TLS handshake (default 30 s).
 	DialTimeout time.Duration
 	// MaxConns caps the connections kept open (default 4).
@@ -91,8 +94,19 @@ func New(cfg Config) (*Transport, error) {
 	if cfg.Endpoint == nil {
 		return nil, errors.New("transport: no endpoint")
 	}
-	if cfg.Auth == nil && cfg.BasicUser == "" {
+	if cfg.Auth == nil && cfg.BasicUser == "" && !cfg.Certificate {
 		return nil, errors.New("transport: no authentication configured")
+	}
+	if cfg.Certificate {
+		if !cfg.secure() {
+			return nil, errors.New("transport: certificate authentication needs HTTPS")
+		}
+		if cfg.TLS == nil || (len(cfg.TLS.Certificates) == 0 && cfg.TLS.GetClientCertificate == nil) {
+			return nil, errors.New("transport: certificate authentication needs a client certificate in the TLS configuration")
+		}
+		if cfg.Encryption == EncryptAlways {
+			return nil, errors.New("transport: certificate authentication cannot encrypt messages; TLS protects them")
+		}
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 30 * time.Second
@@ -109,14 +123,16 @@ func New(cfg Config) (*Transport, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	if cfg.Auth == nil && cfg.Encryption == EncryptAlways {
+	if cfg.Auth == nil && !cfg.Certificate && cfg.Encryption == EncryptAlways {
 		return nil, errors.New("transport: Basic authentication cannot encrypt messages")
 	}
-	if cfg.Auth == nil && !cfg.secure() && cfg.Encryption != EncryptNever {
+	if cfg.Auth == nil && !cfg.Certificate && !cfg.secure() && cfg.Encryption != EncryptNever {
 		return nil, errors.New("transport: Basic authentication over plain HTTP needs EncryptNever (and AllowUnencrypted on the server)")
 	}
 	return &Transport{cfg: cfg, slots: make(chan struct{}, cfg.MaxConns)}, nil
 }
+
+const certificateProfile = "http://schemas.dmtf.org/wbem/wsman/1/wsman/secprofile/https/mutual"
 
 func (c Config) secure() bool { return c.Endpoint.Scheme == "https" }
 
@@ -256,6 +272,17 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 		if cfg.MinVersion == 0 {
 			cfg.MinVersion = tls.VersionTLS12
 		}
+		if t.cfg.Certificate {
+			// HTTP.sys asks for the client certificate after reading the
+			// request: with a renegotiation in TLS 1.2, with post-handshake
+			// authentication in TLS 1.3, which Go does not implement.
+			if cfg.Renegotiation == tls.RenegotiateNever {
+				cfg.Renegotiation = tls.RenegotiateOnceAsClient
+			}
+			if cfg.MaxVersion == 0 {
+				cfg.MaxVersion = tls.VersionTLS12
+			}
+		}
 		tc := tls.Client(conn, cfg)
 		if err := tc.HandshakeContext(dctx); err != nil {
 			_ = conn.Close()
@@ -285,7 +312,7 @@ func (t *Transport) authenticate(ctx context.Context, l *lane, host string, cbt 
 	}
 	scheme := t.cfg.Auth.Scheme()
 	var in []byte
-	for round := 0; round < 4; round++ {
+	for round := 0; round < 10; round++ { // CredSSP needs up to six
 		out, err := hs.Step(in)
 		if err != nil {
 			return fmt.Errorf("wsman: %s authentication: %w", scheme, err)
@@ -344,7 +371,12 @@ func (t *Transport) send(ctx context.Context, l *lane, msg []byte) ([]byte, erro
 		body = sealed
 	} else {
 		hdr.Set("Content-Type", "application/soap+xml;charset=UTF-8")
-		if t.cfg.Auth == nil {
+		switch {
+		case t.cfg.Certificate:
+			// WS-Management's mutual TLS profile: the client certificate
+			// is the credential.
+			hdr.Set("Authorization", certificateProfile)
+		case t.cfg.Auth == nil:
 			hdr.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(t.cfg.BasicUser+":"+t.cfg.BasicPassword)))
 		}
 	}

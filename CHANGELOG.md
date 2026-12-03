@@ -6,6 +6,15 @@ may change the API.
 
 ## Unreleased
 
+- `AuthCredSSP`: CredSSP (NTLM inside TLS, the server's TLS key bound
+  to the authentication, the password delegated), so commands can reach
+  other machines; messages are encrypted with the CredSSP TLS session
+  over HTTP. Checked against pyspnego's acceptor and Windows Server 2022.
+- `AuthCertificate`: TLS client certificate authentication.
+- Fixed: an encrypted response part whose data ended in `-` could hide
+  the boundary after it, failing about one large response in a few
+  hundred (all message encryption: NTLM, Kerberos, CredSSP).
+
 - `PowerShell.Start` starts a pipeline without waiting and returns a
   `Pipeline` (`Events`, `Wait`, `Stop`, `ID`).
 - `RunspacePool.Disconnect` / `Reconnect`, `ListPools` and `Connect`:

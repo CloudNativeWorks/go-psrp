@@ -54,6 +54,8 @@ res, err := pool.PowerShell().
   | NTLMv2 (MIC, channel binding) | message encryption | TLS (+ optional message encryption) |
   | Kerberos (mutual auth, channel binding) | RFC 4121 message encryption | TLS (+ optional message encryption) |
   | Basic | only with `EncryptNever` and `AllowUnencrypted` | TLS |
+  | CredSSP (delegates the password) | CredSSP TLS message encryption | TLS |
+  | Client certificate | — | TLS |
 
   Kerberos needs no `krb5.conf`: the configuration is built in memory and
   the KDCs come from DNS SRV records or `KerberosConfig.KDCs`.
@@ -117,6 +119,42 @@ pool, err := psrp.Open(ctx, psrp.Config{
 	Kerberos: psrp.KerberosConfig{KDCs: []string{"dc01.corp.example.com"}},
 })
 ```
+
+### Reaching other machines from the command (CredSSP)
+
+With NTLM or Kerberos the command cannot use your credentials to reach
+a third machine (a file share, another server): "Access is denied".
+CredSSP hands the password to the server so it can. Allow it on the
+server first (`Enable-WSManCredSSP -Role Server`), and use it only with
+servers you trust with the password:
+
+```go
+pool, err := psrp.Open(ctx, psrp.Config{
+	Host: "web01.corp.example.com", Auth: psrp.AuthCredSSP,
+	Username: `CORP\deploy`, Password: password,
+})
+// Get-ChildItem \\fileserver\share now works inside the session.
+```
+
+Over HTTP the messages are encrypted with the CredSSP TLS session.
+
+### Client certificates
+
+```go
+pair, err := tls.LoadX509KeyPair("client.pem", "client.key")
+pool, err := psrp.Open(ctx, psrp.Config{
+	Host: "web01", UseTLS: true, Auth: psrp.AuthCertificate,
+	TLSConfig: &tls.Config{RootCAs: serverCAs, Certificates: []tls.Certificate{pair}},
+})
+```
+
+The server maps the certificate to a local account
+(`New-Item WSMan:\localhost\ClientCertificate ...`) and needs
+`Service\Auth\Certificate` enabled; the certificate carries the user's
+UPN in its subject alternative name and the Client Authentication
+usage. The connection uses TLS 1.2: HTTP.sys asks for the certificate
+after the request, which TLS 1.3 would need post-handshake
+authentication for.
 
 ### Streaming records
 
@@ -255,8 +293,8 @@ v, ok := o.Property("Length")
 
 ## Not supported (yet)
 
-CredSSP, certificate authentication, Kerberos delegation, the console
-screen buffer, Kerberos message
+Kerberos delegation (use CredSSP for the second hop), CredSSP with
+Kerberos inside (NTLM is used), the console screen buffer, Kerberos message
 encryption with RC4 keys (use HTTPS for RC4-only accounts), the
 PowerShell 7 SSH transport.
 
@@ -284,6 +322,8 @@ Live tests run against a real host when these are set:
 |---|---|
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM tests over HTTP and HTTPS |
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests |
+| `GOPSRP_CREDSSP_SHARE` | CredSSP test: a UNC path on another machine (needs CredSSP allowed on the server) |
+| `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate test (certificate mapped to that local account) |
 | `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for details.

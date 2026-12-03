@@ -79,3 +79,60 @@ func TestAuthToken(t *testing.T) {
 		t.Fatal("unexpected match")
 	}
 }
+
+// tailSealer's data is longer than the message (like a TLS record) and
+// ends in '-', right before the next boundary.
+type tailSealer struct{ chunk int }
+
+func (tailSealer) Protocol() string { return "application/HTTP-CredSSP-session-encrypted" }
+func (t tailSealer) MaxChunk() int  { return t.chunk }
+
+func (tailSealer) Wrap(msg []byte) ([]byte, []byte, int, error) {
+	return []byte("H"), append(bytes.Clone(msg), 'x', '-'), 0, nil
+}
+
+func (tailSealer) Unwrap(h, d []byte) ([]byte, error) {
+	if string(h) != "H" || !bytes.HasSuffix(d, []byte("x-")) {
+		return nil, errors.New("bad part")
+	}
+	return d[:len(d)-2], nil
+}
+
+// Data ending in '-' must not hide the boundary that follows it (it made
+// one CredSSP response in a few hundred fail).
+func TestOpenDataEndingInDash(t *testing.T) {
+	ct, body, err := sealBody(tailSealer{chunk: 1 << 20}, []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(ct, "multipart/encrypted;") {
+		t.Fatalf("content type %q", ct)
+	}
+	got, err := openBody(tailSealer{}, body)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// A chunking sealer splits a long message into parts of a
+// multipart/x-multi-encrypted body.
+func TestSealChunks(t *testing.T) {
+	msg := []byte(strings.Repeat("0123456789", 7)) // 70 bytes
+	ct, body, err := sealBody(tailSealer{chunk: 16}, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(ct, `multipart/x-multi-encrypted;protocol="application/HTTP-CredSSP-session-encrypted"`) {
+		t.Fatalf("content type %q", ct)
+	}
+	if n := bytes.Count(body, []byte("OriginalContent")); n != 5 {
+		t.Fatalf("%d parts", n)
+	}
+	if !bytes.HasSuffix(body, []byte("--Encrypted Boundary--\r\n")) || bytes.Count(body, []byte("Boundary--")) != 1 {
+		t.Fatal("one closing boundary expected")
+	}
+	got, err := openBody(tailSealer{}, body)
+	if err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}

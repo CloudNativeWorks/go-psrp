@@ -23,23 +23,42 @@ type Sealer interface {
 
 const boundary = "Encrypted Boundary"
 
-// sealBody builds the multipart/encrypted body and its Content-Type.
+// chunker is a Sealer whose messages must be wrapped in pieces (CredSSP:
+// one TLS record, 16 KiB, per piece).
+type chunker interface {
+	MaxChunk() int
+}
+
+// sealBody builds the multipart/encrypted body and its Content-Type. A
+// message larger than the sealer's chunk size goes as several parts in a
+// multipart/x-multi-encrypted body.
 func sealBody(s Sealer, msg []byte) (contentType string, body []byte, err error) {
-	header, data, padding, err := s.Wrap(msg)
-	if err != nil {
-		return "", nil, err
+	kind := "multipart/encrypted"
+	chunk := len(msg)
+	if c, ok := s.(chunker); ok && len(msg) > c.MaxChunk() {
+		kind, chunk = "multipart/x-multi-encrypted", c.MaxChunk()
 	}
 	var b bytes.Buffer
-	b.WriteString("--" + boundary + "\r\n")
-	b.WriteString("\tContent-Type: " + s.Protocol() + "\r\n")
-	b.WriteString("\tOriginalContent: type=application/soap+xml;charset=UTF-8;Length=" + strconv.Itoa(len(msg)+padding) + "\r\n")
-	b.WriteString("--" + boundary + "\r\n")
-	b.WriteString("\tContent-Type: application/octet-stream\r\n")
-	b.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(header))))
-	b.Write(header)
-	b.Write(data)
+	for start := 0; start < len(msg) || start == 0; start += chunk {
+		part := msg[start:min(start+chunk, len(msg))]
+		header, data, padding, err := s.Wrap(part)
+		if err != nil {
+			return "", nil, err
+		}
+		b.WriteString("--" + boundary + "\r\n")
+		b.WriteString("\tContent-Type: " + s.Protocol() + "\r\n")
+		b.WriteString("\tOriginalContent: type=application/soap+xml;charset=UTF-8;Length=" + strconv.Itoa(len(part)+padding) + "\r\n")
+		b.WriteString("--" + boundary + "\r\n")
+		b.WriteString("\tContent-Type: application/octet-stream\r\n")
+		b.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(header))))
+		b.Write(header)
+		b.Write(data)
+		if len(msg) == 0 {
+			break
+		}
+	}
 	b.WriteString("--" + boundary + "--\r\n")
-	return fmt.Sprintf(`multipart/encrypted;protocol="%s";boundary="%s"`, s.Protocol(), boundary), b.Bytes(), nil
+	return fmt.Sprintf(`%s;protocol="%s";boundary="%s"`, kind, s.Protocol(), boundary), b.Bytes(), nil
 }
 
 var errBadEncrypted = errors.New("transport: malformed encrypted message")
@@ -146,7 +165,9 @@ func indexBoundary(b []byte) int {
 		if atBoundary(b[i+j:]) {
 			return i + j
 		}
-		i += j + 2
+		// One byte on: encrypted data ending in '-' makes "--" match one
+		// byte before the boundary.
+		i += j + 1
 	}
 }
 
