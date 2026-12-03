@@ -174,3 +174,59 @@ func TestRefusedSecureReadNeedsNoKey(t *testing.T) {
 		t.Fatal("a key exchange ran for a refused secure read")
 	}
 }
+
+// After a key exchange the pool stream is not polled again: a long poll
+// left behind would hold a connection (MaxConnections 1) for its whole
+// operation timeout.
+func TestNoPoolPollAfterExchange(t *testing.T) {
+	f, pool, ctx := openFake(t)
+	f.mu.Lock()
+	before := f.poolReceives
+	f.mu.Unlock()
+	if err := pool.ExchangeKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	f.mu.Lock()
+	n := f.poolReceives - before
+	f.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d pool Receives for one key exchange", n)
+	}
+}
+
+// A host call on the pool's stream is answered by the reader of that
+// stream; the server waits for it otherwise.
+func TestPoolStreamHostCallAnswered(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	cfg.HostUI = &fakeHost{line: "typed"}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.PowerShell().AddCommand("Ask-Pool").Invoke(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ectx, ecancel := context.WithTimeout(ctx, time.Second)
+	for range pool.UserEvents(ectx) {
+	}
+	ecancel()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.poolHostAnswers) != 1 {
+		t.Fatalf("%d pool host answers", len(f.poolHostAnswers))
+	}
+	if mr, _ := f.poolHostAnswers[0].Property("mr"); mr != "typed" {
+		t.Fatalf("answer %v", mr)
+	}
+}
+
+func TestPoolWaitAfterClose(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	_ = pool.Close(ctx)
+	if _, err := pool.AvailableRunspaces(ctx); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("%v", err)
+	}
+}

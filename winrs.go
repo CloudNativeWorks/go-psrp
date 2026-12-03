@@ -43,9 +43,9 @@ type ShellOptions struct {
 	WorkingDirectory string
 	// Environment adds variables to the shell's environment.
 	Environment map[string]string
-	// Codepage is the console code page of the output: 65001 (UTF-8) by
-	// default; 0 keeps it. Use the server's OEM code page (437, 857, ...)
-	// for programs that cannot write UTF-8.
+	// Codepage is the console code page of the output: 0 means 65001
+	// (UTF-8), a negative value keeps the server's. Use the server's OEM
+	// code page (437, 857, ...) for programs that cannot write UTF-8.
 	Codepage int
 	// NoProfile starts the shell without loading the user's profile.
 	NoProfile bool
@@ -100,8 +100,11 @@ func OpenShell(ctx context.Context, cfg Config, opts ShellOptions) (*Shell, erro
 
 // ProcessResult is what a program run with Run left.
 type ProcessResult struct {
+	// Stdout and Stderr are the program's output as it wrote it (in the
+	// shell's code page).
 	Stdout, Stderr []byte
-	ExitCode       int
+	// ExitCode is the exit code the server reported.
+	ExitCode int
 }
 
 // Run runs a program and collects its output. command and args are
@@ -116,7 +119,9 @@ func (s *Shell) Run(ctx context.Context, command string, args ...string) (*Proce
 // Exec runs a program with stdin read from in (nil: none) and its output
 // written to stdout and stderr as it arrives (nil discards), and returns
 // its exit code. Cancelling ctx interrupts the program (Ctrl+C) and ends
-// the command.
+// the command. Exec returns when the program ends, without waiting for
+// in: a Read in progress then finishes in the background and its data is
+// dropped.
 func (s *Shell) Exec(ctx context.Context, in io.Reader, stdout, stderr io.Writer, command string, args ...string) (int, error) {
 	if stdout == nil {
 		stdout = io.Discard
@@ -146,10 +151,13 @@ func (s *Shell) Exec(ctx context.Context, in io.Reader, stdout, stderr io.Writer
 		_ = s.ws.Signal(dctx, s.id, cmdID, wsman.SignalTerminate)
 	}()
 
-	inErr := make(chan error, 1)
 	ictx, stopInput := context.WithCancel(ctx)
 	defer stopInput()
-	go func() { inErr <- s.sendInput(ictx, cmdID, in) }()
+	go func() {
+		if err := s.sendInput(ictx, cmdID, in); err != nil && ictx.Err() == nil {
+			s.log.Debug("stdin ended early", "err", err)
+		}
+	}()
 
 	for {
 		rctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
@@ -172,10 +180,9 @@ func (s *Shell) Exec(ctx context.Context, in io.Reader, stdout, stderr io.Writer
 		}
 		if r.Done {
 			finished = true
+			// The program ended: stdin is not waited for (a reader that
+			// never ends, such as a terminal, would hold Exec).
 			stopInput()
-			if err := <-inErr; err != nil && !errors.Is(err, context.Canceled) {
-				s.log.Debug("stdin ended early", "err", err)
-			}
 			if r.ExitCode == nil {
 				return 0, fmt.Errorf("psrp: %s ended without an exit code", command)
 			}

@@ -35,6 +35,11 @@ func newKerberos(c *Config) (*transport.Kerberos, error) {
 		}
 		k.CCache = cc
 		k.User, k.Realm = cc.DefaultPrincipal.PrincipalName.PrincipalNameString(), cc.DefaultPrincipal.Realm
+		// A cache holds someone's ticket: never sign in as somebody else
+		// than the user named (an empty password is not "use any ticket").
+		if want := c.Username; want != "" && !samePrincipal(want, k.User, k.Realm) {
+			return nil, fmt.Errorf("psrp: the Kerberos credential cache %s holds %s@%s, not %s", cache, k.User, k.Realm, want)
+		}
 		if c.Kerberos.Realm != "" {
 			k.Realm = c.Kerberos.Realm
 		}
@@ -55,6 +60,18 @@ func newKerberos(c *Config) (*transport.Kerberos, error) {
 	}
 	k.User, k.Realm = user, strings.ToUpper(realm)
 	return k, nil
+}
+
+// samePrincipal compares a configured user name ("user@REALM",
+// "DOMAIN\user" or "user") with a cache's principal.
+func samePrincipal(name, user, realm string) bool {
+	if u, r, ok := strings.Cut(name, "@"); ok {
+		return strings.EqualFold(u, user) && strings.EqualFold(r, realm)
+	}
+	if i := strings.IndexByte(name, '\\'); i >= 0 {
+		name = name[i+1:]
+	}
+	return strings.EqualFold(name, user)
 }
 
 // defaultCCache is MIT Kerberos' default credential cache, when it is a

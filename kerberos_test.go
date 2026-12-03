@@ -52,3 +52,14 @@ func TestCredSSPNeedsPassword(t *testing.T) {
 		t.Fatal("CredSSP without a password accepted")
 	}
 }
+
+// An empty password never signs in as the user whose ticket happens to be
+// in the default cache.
+func TestCCacheOfAnotherUserRefused(t *testing.T) {
+	if !samePrincipal(`CORP\svc`, "svc", "CORP.EXAMPLE") || !samePrincipal("svc@corp.example", "svc", "CORP.EXAMPLE") || !samePrincipal("SVC", "svc", "X") {
+		t.Fatal("same principal not recognised")
+	}
+	if samePrincipal("admin@CORP.EXAMPLE", "svc", "CORP.EXAMPLE") || samePrincipal("svc@OTHER", "svc", "CORP.EXAMPLE") {
+		t.Fatal("another principal accepted")
+	}
+}

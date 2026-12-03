@@ -370,8 +370,9 @@ func (p *RunspacePool) receive(ctx context.Context, commandID string, defrag *ps
 }
 
 // ExchangeKeys runs the session key exchange that SecureString values
-// need. It runs at most once per pool; Invoke calls it when a parameter
-// or input holds a SecureString.
+// need. It runs at most once per pool, and runs by itself when a
+// parameter, input value or host answer holds a SecureString, and when
+// a pipeline's output holds one the server encrypted.
 func (p *RunspacePool) ExchangeKeys(ctx context.Context) error {
 	p.keyMu.Lock()
 	defer p.keyMu.Unlock()

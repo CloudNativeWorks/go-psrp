@@ -1,12 +1,13 @@
 // Package clixml encodes and decodes the PowerShell serialization format
 // (CLIXML, MS-PSRP 2.2.5) used by PowerShell Remoting.
 //
-// Go values map to CLIXML as follows; decoding returns the same types:
+// Go values map to CLIXML as follows; decoding returns the same types,
+// except that I32 decodes to int32:
 //
 //	nil                 Nil
 //	string              S
 //	bool                B
-//	int32, int          I32 (int must fit)
+//	int32, int          I32 (an int beyond int32's range: I64)
 //	int64               I64
 //	int16, int8         I16, SB
 //	uint8 (byte)        By
@@ -15,6 +16,7 @@
 //	Decimal             D
 //	time.Time           DT
 //	time.Duration       TS
+//	TimeSpan            TS beyond time.Duration's range (±292 years)
 //	[]byte              BA
 //	Char                C
 //	GUID                G

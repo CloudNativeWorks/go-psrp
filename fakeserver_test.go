@@ -44,9 +44,12 @@ type fakeServer struct {
 	neverOpen    bool
 	maxRunspaces int32
 	resets       int
-	requests     []string // actions in order
-	signals      []string
-	deleted      bool
+	// poolReceives counts Receives of the pool's own stream.
+	poolReceives    int
+	poolHostAnswers []*clixml.Object
+	requests        []string // actions in order
+	signals         []string
+	deleted         bool
 	// perReceive caps the stream elements of one Receive answer.
 	perReceive   int
 	disconnected bool
@@ -168,6 +171,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var queue *[][]byte
 		done := false
 		if id == "" {
+			f.poolReceives++
 			queue = &f.pool
 		} else {
 			c := f.cmds[id]
@@ -233,6 +237,8 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					f.answerPublicKey(m.Data)
 				case psrpmsg.SetMaxRunspaces, psrpmsg.SetMinRunspaces, psrpmsg.GetAvailableRunspaces, psrpmsg.ResetRunspaceState:
 					f.poolCall(m)
+				case psrpmsg.RunspacePoolHostResp:
+					f.poolHostAnswers = append(f.poolHostAnswers, f.decode(m.Data).(*clixml.Object))
 				}
 			}
 		}
@@ -394,7 +400,9 @@ func (f *fakeServer) commandMessage(c *fakeCmd, raw []byte) {
 
 // run produces the command's output once its input is complete.
 func (f *fakeServer) run(c *fakeCmd) {
-	if c.started || (!c.noInput && !c.inputEnd) {
+	// A command fails at once whatever its input ("Throw"); the others
+	// run once their input is complete.
+	if c.started || (!c.noInput && !c.inputEnd && c.name != "Throw") {
 		return
 	}
 	c.started = true
@@ -412,6 +420,10 @@ func (f *fakeServer) run(c *fakeCmd) {
 	case "Make-Secure":
 		f.ensureKey()
 		f.queue(c, psrpmsg.PipelineOutput, f.encode(clixml.SecureString(c.args[0].(string))))
+		f.finish(c, ok)
+	case "Ask-Pool":
+		// A host call on the pool's stream (ReadLine), not the pipeline's.
+		f.queuePool(psrpmsg.RunspacePoolHostCall, `<Obj RefId="0"><MS><I64 N="ci">21</I64><Obj N="mi" RefId="1"><TN RefId="0"><T>System.Management.Automation.Remoting.RemoteHostMethodId</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>ReadLine</ToString><I32>11</I32></Obj><Obj N="mp" RefId="2"><TN RefId="1"><T>System.Collections.ArrayList</T><T>System.Object</T></TN><LST /></Obj></MS></Obj>`)
 		f.finish(c, ok)
 	case "Raise-Event":
 		f.queuePool(psrpmsg.UserEvent, `<Obj RefId="0"><MS><I32 N="PSEventArgs.EventIdentifier">1</I32><S N="PSEventArgs.SourceIdentifier">Fake.Source</S><DT N="PSEventArgs.TimeGenerated">2026-12-03T10:00:00Z</DT><Nil N="PSEventArgs.Sender" /><Nil N="PSEventArgs.SourceArgs" /><S N="PSEventArgs.MessageData">`+c.args[0].(string)+`</S><S N="PSEventArgs.ComputerName">fake</S></MS></Obj>`)

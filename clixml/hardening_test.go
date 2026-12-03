@@ -126,3 +126,10 @@ func TestURIWithBarePercent(t *testing.T) {
 		t.Fatalf("%#v", u)
 	}
 }
+
+func TestDecimalSpacesTrimmed(t *testing.T) {
+	b, err := Marshal(Decimal(" 1.5 "), nil)
+	if err != nil || string(b) != "<D>1.5</D>" {
+		t.Fatalf("%s %v", b, err)
+	}
+}

@@ -13,8 +13,9 @@ With [pyspnego](https://github.com/jborean93/pyspnego) installed, point
 `GOPSRP_PYTHON` at that Python to check the NTLM code against an
 independent implementation.
 
-The live tests run against a real Windows host when these are set; they
-are skipped otherwise:
+The live tests run against a real host when these are set; they are
+skipped otherwise (the Windows ones also need `GOPSRP_HOST`,
+`GOPSRP_USER` and `GOPSRP_PASSWORD`):
 
 | Variable | Tests |
 |---|---|
@@ -23,6 +24,11 @@ are skipped otherwise:
 | `GOPSRP_JEA_ENDPOINT` | JEA, see [testdata/jea](testdata/jea/README.md) |
 | `GOPSRP_CREDSSP_SHARE` | CredSSP and the second hop (CredSSP allowed on the server) |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate authentication |
+| `GOPSRP_KRB_CCACHE` | Kerberos with a `kinit` credential cache (with `GOPSRP_KRB_HOST`) |
+| `GOPSRP_PWSH` | A local PowerShell 7 (`pwsh`, or `docker run --rm -i <image> pwsh`): out-of-process and SSH transports, file transfer; no Windows needed |
+| `GOPSRP_SSH_HOST`, `GOPSRP_SSH_PORT`, `GOPSRP_SSH_USER`, `GOPSRP_SSH_PASSWORD`, `GOPSRP_SSH_HOSTKEY`, `GOPSRP_SSH_KEY` | PowerShell 7 behind a real sshd |
+| `GOPSRP_PYTHON` | A Python with pyspnego: NTLM and CredSSP interop |
+| `GOPSRP_DEBUG` | Debug logs of the live tests |
 
 Use a test machine: the live tests create and remove temporary files.
 

@@ -6,6 +6,28 @@ may change the API.
 
 ## Unreleased
 
+Changed (behaviour existing code may notice):
+
+- A TimeSpan beyond `time.Duration`'s range (such as `TimeSpan.MaxValue`,
+  AD's "never") decodes to `clixml.TimeSpan` instead of a wrong
+  `time.Duration`: a type assertion to `time.Duration` no longer holds
+  for it.
+- `Open` gives up after `Config.OpenTimeout` (3 minutes by default, as
+  PowerShell does) even when ctx allows longer.
+- A pipeline that ends without a final state is an error, not success.
+- An `*clixml.Object` used twice in one message is sent once and then
+  referred to (`<Ref>`), as PowerShell does; the server sees one object.
+- `clixml.Decimal` must hold a decimal number (surrounding spaces are
+  trimmed); text that is not one is refused before anything is sent.
+- After `Close` nothing more is sent on the pool's connections.
+- Kerberos with an empty password uses the credential cache
+  (`$KRB5CCNAME`, `/tmp/krb5cc_<uid>`), and only when it holds the user
+  named in `Username` (or `Username` is empty).
+- Breaking out of `Events` stops the pipeline and then also ends its
+  command on the server.
+
+Added:
+
 - `CredSSPConfig.Kerberos`: CredSSP with Kerberos inside its TLS session
   instead of NTLM, for domains that refuse NTLM (`psrp -auth
   credssp-kerberos`). Checked against Windows Server 2022: the server
@@ -56,6 +78,8 @@ Fixed (found by a review of the whole library):
   together at the message limit.
 - A Receive whose answer had begun is not sent again on a new
   connection (its output would have been lost).
+- A kept-alive connection the server had closed is retried on Windows
+  clients too (Windows reports it as WSAECONNABORTED or WSAECONNRESET).
 - On an encrypted connection an unencrypted answer is refused, and the
   connection is not reused after one.
 - A key exchange given up on no longer breaks every later one.

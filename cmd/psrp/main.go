@@ -66,7 +66,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.auth, "auth", "ntlm", "ntlm, kerberos, basic, credssp, credssp-kerberos or certificate")
 	fs.StringVar(&o.certFile, "cert", "", "client certificate PEM file (-auth certificate)")
 	fs.StringVar(&o.keyFile, "key", "", "its private key PEM file (-auth certificate)")
-	fs.StringVar(&o.realm, "realm", "", "Kerberos realm (default from -user)")
+	fs.StringVar(&o.realm, "realm", "", "Kerberos realm (default from -user when it is user@REALM)")
 	fs.StringVar(&o.kdc, "kdc", "", "Kerberos KDC host[:port] (default from DNS)")
 	fs.StringVar(&o.keytab, "keytab", "", "Kerberos keytab file instead of a password")
 	fs.StringVar(&o.ccache, "ccache", "", "Kerberos credential cache (kinit) instead of a password")

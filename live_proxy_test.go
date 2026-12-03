@@ -16,11 +16,38 @@ import (
 // HTTP (NTLM message encryption) and HTTPS.
 func TestLiveProxy(t *testing.T) {
 	base := liveConfig(t)
+	proxy, tunnels := connectProxy(t)
+	for _, tls := range []bool{false, true} {
+		cfg := base
+		cfg.UseTLS = tls
+		cfg.Proxy = ProxyURL(proxy)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		pool, err := Open(ctx, cfg)
+		if err != nil {
+			cancel()
+			t.Fatalf("tls=%v: %v", tls, err)
+		}
+		res, err := pool.PowerShell().AddScript(`$env:COMPUTERNAME`).Invoke(ctx)
+		_ = pool.Close(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("tls=%v: %v", tls, err)
+		}
+		t.Logf("tls=%v through the proxy: %v", tls, res.Output[0])
+	}
+	if tunnels.Load() == 0 {
+		t.Fatal("the proxy was not used")
+	}
+}
+
+// connectProxy runs a CONNECT proxy on localhost for tests.
+func connectProxy(t *testing.T) (*url.URL, *atomic.Int32) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { _ = ln.Close() })
 	var tunnels atomic.Int32
 	go func() {
 		for {
@@ -48,25 +75,5 @@ func TestLiveProxy(t *testing.T) {
 			}(c)
 		}
 	}()
-	for _, tls := range []bool{false, true} {
-		cfg := base
-		cfg.UseTLS = tls
-		cfg.Proxy = ProxyURL(&url.URL{Scheme: "http", Host: ln.Addr().String()})
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		pool, err := Open(ctx, cfg)
-		if err != nil {
-			cancel()
-			t.Fatalf("tls=%v: %v", tls, err)
-		}
-		res, err := pool.PowerShell().AddScript(`$env:COMPUTERNAME`).Invoke(ctx)
-		_ = pool.Close(ctx)
-		cancel()
-		if err != nil {
-			t.Fatalf("tls=%v: %v", tls, err)
-		}
-		t.Logf("tls=%v through the proxy: %v", tls, res.Output[0])
-	}
-	if tunnels.Load() == 0 {
-		t.Fatal("the proxy was not used")
-	}
+	return &url.URL{Scheme: "http", Host: ln.Addr().String()}, &tunnels
 }

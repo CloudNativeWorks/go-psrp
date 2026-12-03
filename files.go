@@ -24,7 +24,7 @@ begin {
 	$ErrorActionPreference = 'Stop'
 	$dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 	$tmp = Join-Path ([IO.Path]::GetDirectoryName($dest)) ('.' + [IO.Path]::GetFileName($dest) + '.' + $Suffix + '.tmp')
-	$fs = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+	$fs = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Delete)
 	$sha = [Security.Cryptography.SHA256]::Create()
 	$expected = $null
 	$size = [long]0
@@ -97,7 +97,10 @@ func (p *RunspacePool) CopyFile(ctx context.Context, r io.Reader, path string) (
 	done := make(chan result, 1)
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go func() { res, err := pl.Wait(rctx); done <- result{res, err} }()
+	// The wait is not tied to ctx: a copy whose input was all sent may
+	// already be in place, and its result tells. A cancelled copy is
+	// stopped below, which ends the wait.
+	go func() { res, err := pl.Wait(context.WithoutCancel(rctx)); done <- result{res, err} }()
 
 	sum := sha256.New()
 	werr := copyPieces(ctx, pl, r, sum)

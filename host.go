@@ -90,7 +90,7 @@ type Credential struct {
 // HostException.
 var ErrHostNotSupported = errors.New("the host does not support this call")
 
-// HostUIBase implements Host by refusing every interactive call and
+// HostUIBase implements HostUI by refusing every interactive call and
 // dropping host output. Embed it and override what you need.
 type HostUIBase struct{}
 

@@ -111,6 +111,7 @@ type Config struct {
 	// TLSConfig is used for HTTPS (RootCAs, ServerName, ...).
 	TLSConfig *tls.Config
 
+	// Auth is the WinRM authentication (default NTLM).
 	Auth     AuthMethod
 	Username string // "DOMAIN\user", "user@REALM" or a local "user"
 	Password string
@@ -120,6 +121,7 @@ type Config struct {
 	// CredSSP holds the settings for AuthCredSSP.
 	CredSSP CredSSPConfig
 
+	// Encryption says when WinRM messages are sealed (default: over HTTP).
 	Encryption Encryption
 
 	// ConfigurationName is the session configuration (endpoint), e.g. a
@@ -147,10 +149,13 @@ type Config struct {
 	// for a direct connection: ProxyFromEnvironment follows HTTPS_PROXY,
 	// HTTP_PROXY and NO_PROXY, ProxyURL always uses one proxy. The
 	// connection is tunnelled with CONNECT (user:password in the proxy
-	// URL is sent as Basic authentication).
+	// URL is sent as Basic authentication). It applies to SSH too, where
+	// it is asked with an "ssh://host:port" URL (so ProxyFromEnvironment
+	// returns no proxy there; use ProxyURL).
 	Proxy func(*url.URL) (*url.URL, error)
 	// ConnectRetries is how many times a failed connect is tried again,
-	// with growing waits (0.5 s up to 10 s); nothing was sent then.
+	// with growing waits (0.5 s up to 10 s); nothing was sent then
+	// (WinRM and SSH).
 	ConnectRetries int
 
 	// MinRunspaces and MaxRunspaces size the runspace pool on the server
@@ -169,7 +174,8 @@ type Config struct {
 	ApplicationArguments map[string]any
 	// Locale is the language of the server's messages and DataLocale the
 	// culture for formatting numbers and dates (default "en-US"; DataLocale
-	// defaults to Locale), e.g. "tr-TR".
+	// defaults to Locale), e.g. "tr-TR". WinRM only: they travel in the
+	// WS-Management headers.
 	Locale, DataLocale string
 
 	// HostUI answers Read-Host, prompts and Get-Credential; nil tells the
@@ -182,6 +188,8 @@ type Config struct {
 	// {"pwsh", "-s", "-NoLogo", "-NoProfile"}, instead of connecting.
 	Process []string
 
+	// Logger receives debug messages (authentication rounds, ignored
+	// messages); nil discards them.
 	Logger *slog.Logger
 }
 
@@ -191,7 +199,9 @@ type ApartmentState int32
 const (
 	// ApartmentUnknown (the default) leaves it to the server (MTA).
 	ApartmentUnknown ApartmentState = iota
+	// ApartmentSTA is the single-threaded apartment some COM objects need.
 	ApartmentSTA
+	// ApartmentMTA is the multithreaded apartment.
 	ApartmentMTA
 )
 
@@ -199,16 +209,21 @@ const (
 type ThreadOptions int32
 
 const (
-	ThreadDefault          ThreadOptions = 0
-	ThreadUseNewThread     ThreadOptions = 1
-	ThreadReuseThread      ThreadOptions = 2
+	// ThreadDefault lets the server choose (it runs pipelines on its own
+	// thread).
+	ThreadDefault ThreadOptions = 0
+	// ThreadUseNewThread runs each pipeline on a new thread.
+	ThreadUseNewThread ThreadOptions = 1
+	// ThreadReuseThread runs pipelines on one thread of the pool's own.
+	ThreadReuseThread ThreadOptions = 2
+	// ThreadUseCurrentThread runs pipelines on the server's calling thread.
 	ThreadUseCurrentThread ThreadOptions = 3
 )
 
 // KerberosConfig configures AuthKerberos. Nothing is read from krb5.conf.
 type KerberosConfig struct {
-	// Realm is the Kerberos realm; derived from Username when it is
-	// "user@REALM" or "DOMAIN\user" (DOMAIN must then be the realm's name).
+	// Realm is the Kerberos realm; derived from Username only when it is
+	// "user@REALM" (a "DOMAIN\user" name needs Realm).
 	Realm string
 	// KDCs are "host[:port]" entries; empty means DNS SRV lookup of
 	// _kerberos._tcp.<realm>.
@@ -221,7 +236,8 @@ type KerberosConfig struct {
 	// CCacheFile uses the ticket-granting ticket in a credential cache
 	// (from kinit); the user and realm come from the cache. With no
 	// password, keytab or cache given, $KRB5CCNAME (a FILE: cache) or
-	// /tmp/krb5cc_<uid> is used, as MIT Kerberos does.
+	// /tmp/krb5cc_<uid> is used, as MIT Kerberos does. A cache holding
+	// another principal than a non-empty Username is refused.
 	CCacheFile string
 }
 
@@ -322,7 +338,8 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 }
 
 // ProxyFromEnvironment picks the proxy from HTTPS_PROXY / HTTP_PROXY
-// (by the endpoint's scheme) and NO_PROXY, like net/http.
+// (by the endpoint's scheme) and NO_PROXY, like net/http. Only http://
+// and https:// proxies work; a socks5:// one fails at connect time.
 func ProxyFromEnvironment(u *url.URL) (*url.URL, error) {
 	return httpproxy.FromEnvironment().ProxyFunc()(u)
 }

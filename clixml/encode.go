@@ -100,10 +100,11 @@ func (e *Encoder) encode(name string, v any) error {
 	case float64:
 		e.prim("Db", name, formatFloat(x, 64))
 	case Decimal:
-		if !decimalText.MatchString(string(x)) {
+		d := strings.TrimSpace(string(x)) // .NET trims it too
+		if !decimalText.MatchString(d) {
 			return fmt.Errorf("clixml: %q is not a decimal number", string(x))
 		}
-		e.prim("D", name, string(x))
+		e.prim("D", name, d)
 	case TimeSpan:
 		if !durationText.MatchString(string(x)) {
 			return fmt.Errorf("clixml: %q is not a TimeSpan", string(x))

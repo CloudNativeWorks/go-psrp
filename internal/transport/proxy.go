@@ -7,16 +7,26 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"time"
 )
 
+// Dialer is a dial function such as net.Dialer.DialContext.
+type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
+
 // connectVia opens a tunnel to addr through an HTTP(S) proxy with CONNECT.
 // The WinRM connection then runs inside the tunnel, so its
 // connection-bound authentication works as without a proxy.
 func (t *Transport) connectVia(ctx context.Context, proxy *url.URL, addr string) (net.Conn, error) {
+	return ConnectVia(ctx, t.cfg.Dial, t.cfg.ConnectRetries, t.cfg.Logger, proxy, addr)
+}
+
+// ConnectVia opens a tunnel to addr through an HTTP(S) proxy with CONNECT
+// (any connection, e.g. SSH); dial and retries reach the proxy.
+func ConnectVia(ctx context.Context, dial Dialer, retries int, log *slog.Logger, proxy *url.URL, addr string) (net.Conn, error) {
 	host := proxy.Hostname()
 	port := proxy.Port()
 	switch proxy.Scheme {
@@ -31,7 +41,7 @@ func (t *Transport) connectVia(ctx context.Context, proxy *url.URL, addr string)
 	default:
 		return nil, fmt.Errorf("wsman: proxy scheme %q is not supported (http or https)", proxy.Scheme)
 	}
-	conn, err := t.rawDial(ctx, net.JoinHostPort(host, port))
+	conn, err := Dial(ctx, dial, retries, log, net.JoinHostPort(host, port))
 	if err != nil {
 		return nil, fmt.Errorf("wsman: connect to proxy %s: %w", proxy.Host, err)
 	}
@@ -83,17 +93,25 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // rawDial opens a TCP connection, retrying a failed connect when asked to.
 func (t *Transport) rawDial(ctx context.Context, addr string) (net.Conn, error) {
-	dial := t.cfg.Dial
+	return Dial(ctx, t.cfg.Dial, t.cfg.ConnectRetries, t.cfg.Logger, addr)
+}
+
+// Dial opens a TCP connection with dial (nil: net.Dialer), trying a
+// failed connect again up to retries times with growing waits.
+func Dial(ctx context.Context, dial Dialer, retries int, log *slog.Logger, addr string) (net.Conn, error) {
 	if dial == nil {
 		dial = (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext
+	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
 	}
 	wait := 500 * time.Millisecond
 	for attempt := 0; ; attempt++ {
 		conn, err := dial(ctx, "tcp", addr)
-		if err == nil || attempt >= t.cfg.ConnectRetries || ctx.Err() != nil {
+		if err == nil || attempt >= retries || ctx.Err() != nil {
 			return conn, err
 		}
-		t.cfg.Logger.Debug("connect failed, retrying", "addr", addr, "attempt", attempt+1, "err", err)
+		log.Debug("connect failed, retrying", "addr", addr, "attempt", attempt+1, "err", err)
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():

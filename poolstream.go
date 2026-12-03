@@ -25,6 +25,7 @@ const maxQueuedEvents = 1000
 type poolState struct {
 	changed  chan struct{} // closed and replaced after each answer
 	waiters  int
+	want     int // waiters asking for another answer since the last round
 	pumping  bool
 	err      error // the reader's last error, for the waiters of that round
 	avail    map[int64]any
@@ -53,11 +54,6 @@ func (p *RunspacePool) waitPool(ctx context.Context, cond func() bool) error {
 			p.mu.Unlock()
 			return nil
 		}
-		if woke && p.ps.err != nil {
-			err := p.ps.err
-			p.mu.Unlock()
-			return err
-		}
 		if p.closed {
 			p.mu.Unlock()
 			return errors.New("psrp: the runspace pool is closed")
@@ -66,6 +62,12 @@ func (p *RunspacePool) waitPool(ctx context.Context, cond func() bool) error {
 			p.mu.Unlock()
 			return ErrDisconnected
 		}
+		if woke && p.ps.err != nil {
+			err := p.ps.err
+			p.mu.Unlock()
+			return err
+		}
+		p.ps.want++
 		if !p.ps.pumping {
 			p.ps.pumping, p.ps.err = true, nil
 			pctx, stop := context.WithCancel(context.WithoutCancel(ctx))
@@ -84,11 +86,30 @@ func (p *RunspacePool) waitPool(ctx context.Context, cond func() bool) error {
 	}
 }
 
-// pump reads the pool stream while somebody waits on it.
+// pump reads the pool stream while somebody waits on it: one Receive per
+// round, and another round only when a waiter asked for more after the
+// last one (so a satisfied waiter leaves no long poll behind).
 func (p *RunspacePool) pump(ctx context.Context) {
 	for {
+		p.mu.Lock()
+		if p.ps.want == 0 || p.closed || p.disconnected {
+			p.ps.pumping = false
+			p.ps.pumpStop()
+			p.mu.Unlock()
+			return
+		}
+		p.ps.want = 0
+		p.mu.Unlock()
 		msgs, _, err := p.receive(ctx, "", &p.poolDefrag)
 		for _, m := range msgs {
+			if m.Type == psrpmsg.RunspacePoolHostCall {
+				// A host call at the pool level: answered here, as the
+				// server waits for it.
+				if herr := p.hostCall(ctx, m, ""); herr != nil && err == nil {
+					err = herr
+				}
+				continue
+			}
 			if _, merr := p.poolMessage(m); merr != nil && err == nil {
 				if errors.Is(merr, errStaleSessionKey) {
 					p.log.Debug("stale session key answer skipped", "err", merr)
@@ -101,7 +122,7 @@ func (p *RunspacePool) pump(ctx context.Context) {
 		p.ps.err = err
 		close(p.ps.changed)
 		p.ps.changed = make(chan struct{})
-		if err != nil || p.ps.waiters == 0 || p.closed || p.disconnected {
+		if err != nil {
 			p.ps.pumping = false
 			p.ps.pumpStop()
 			p.mu.Unlock()
@@ -236,15 +257,20 @@ func (p *RunspacePool) ResetRunspaceState(ctx context.Context) error {
 // UserEvent is an event the session forwards to the client
 // (Register-EngineEvent -Forward, Register-ObjectEvent -Forward).
 type UserEvent struct {
-	EventIdentifier  int32
+	// EventIdentifier numbers the event in the session.
+	EventIdentifier int32
+	// SourceIdentifier is the name the event was registered under.
 	SourceIdentifier string
-	TimeGenerated    time.Time
-	Sender           any
-	SourceArgs       any
-	MessageData      any
-	ComputerName     string
-	RunspaceID       clixml.GUID
-	Raw              *clixml.Object
+	// TimeGenerated is when the server raised it.
+	TimeGenerated time.Time
+	// Sender, SourceArgs and MessageData are the event's objects, as
+	// deserialized.
+	Sender, SourceArgs, MessageData any
+	// ComputerName and RunspaceID say where it was raised.
+	ComputerName string
+	RunspaceID   clixml.GUID
+	// Raw is the whole event object.
+	Raw *clixml.Object
 }
 
 func newUserEvent(o *clixml.Object) *UserEvent {

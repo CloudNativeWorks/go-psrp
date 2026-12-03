@@ -39,11 +39,12 @@ type Client struct {
 	// returns nothing, as a WinRM Receive does.
 	OperationTimeout time.Duration
 
-	wmu sync.Mutex // one packet at a time
+	wmu chan struct{} // one packet at a time on the stream
 
 	mu     sync.Mutex
 	queues map[string]*queue
-	err    error // the stream ended
+	closed map[string]bool // commands closed: their late data is dropped
+	err    error           // the stream ended
 	done   chan struct{}
 }
 
@@ -51,12 +52,14 @@ type queue struct {
 	data  [][]byte
 	ready chan struct{} // closed and replaced when data arrives
 	acks  map[string]chan struct{}
+	turn  chan struct{} // one packet waiting for its acknowledgement
 }
 
 // New starts reading the server's packets from r; w carries the
 // client's, closer ends the stream.
 func New(r io.Reader, w io.Writer, closer io.Closer) *Client {
-	c := &Client{w: w, closer: closer, queues: map[string]*queue{}, done: make(chan struct{}), OperationTimeout: 20 * time.Second}
+	c := &Client{w: w, closer: closer, queues: map[string]*queue{}, closed: map[string]bool{}, done: make(chan struct{}),
+		wmu: make(chan struct{}, 1), OperationTimeout: 20 * time.Second}
 	go c.read(r)
 	return c
 }
@@ -64,7 +67,7 @@ func New(r io.Reader, w io.Writer, closer io.Closer) *Client {
 func (c *Client) queue(guid string) *queue {
 	q := c.queues[guid]
 	if q == nil {
-		q = &queue{ready: make(chan struct{}), acks: map[string]chan struct{}{}}
+		q = &queue{ready: make(chan struct{}), acks: map[string]chan struct{}{}, turn: make(chan struct{}, 1)}
 		c.queues[guid] = q
 	}
 	return q
@@ -94,6 +97,11 @@ func (c *Client) read(r io.Reader) {
 		}
 		guid := strings.ToLower(p.GUID)
 		c.mu.Lock()
+		if c.closed[guid] {
+			// The command was closed: what it still sends has no reader.
+			c.mu.Unlock()
+			continue
+		}
 		q := c.queue(guid)
 		switch kind := p.XMLName.Local; kind {
 		case "Data":
@@ -138,6 +146,22 @@ func (c *Client) read(r io.Reader) {
 	close(c.done)
 }
 
+// write puts one line on the stream. A write the server does not take
+// (it stopped reading) holds the stream; later writers give up when
+// their ctx ends.
+func (c *Client) write(ctx context.Context, line string) error {
+	select {
+	case c.wmu <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("outofproc: waiting to write: %w", ctx.Err())
+	}
+	defer func() { <-c.wmu }()
+	if _, err := io.WriteString(c.w, line+"\n"); err != nil {
+		return fmt.Errorf("outofproc: write: %w", err)
+	}
+	return nil
+}
+
 func truncate(b []byte) string {
 	if len(b) > 300 {
 		return string(b[:300]) + "..."
@@ -145,7 +169,9 @@ func truncate(b []byte) string {
 	return string(b)
 }
 
-// send writes one packet and waits for its acknowledgement.
+// send writes one packet and waits for its acknowledgement. Packets for
+// one GUID take turns: each waits for the previous one's acknowledgement,
+// as the protocol has one outstanding packet per GUID.
 func (c *Client) send(ctx context.Context, guid, ackKind, line string) error {
 	c.mu.Lock()
 	if c.err != nil {
@@ -154,14 +180,27 @@ func (c *Client) send(ctx context.Context, guid, ackKind, line string) error {
 		return err
 	}
 	q := c.queue(guid)
+	c.mu.Unlock()
+	select {
+	case q.turn <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("outofproc: waiting to send: %w", ctx.Err())
+	}
+	defer func() { <-q.turn }()
+	c.mu.Lock()
+	if c.err != nil {
+		err := c.err
+		c.mu.Unlock()
+		return err
+	}
 	ch := make(chan struct{})
 	q.acks[ackKind] = ch
 	c.mu.Unlock()
-	c.wmu.Lock()
-	_, err := io.WriteString(c.w, line+"\n")
-	c.wmu.Unlock()
-	if err != nil {
-		return fmt.Errorf("outofproc: write: %w", err)
+	if err := c.write(ctx, line); err != nil {
+		c.mu.Lock()
+		delete(q.acks, ackKind)
+		c.mu.Unlock()
+		return err
 	}
 	select {
 	case <-ch:
@@ -289,13 +328,15 @@ func (c *Client) Signal(ctx context.Context, _, commandID, code string) error {
 		err := c.send(ctx, guid, "CloseAck", fmt.Sprintf("<Close PSGuid='%s' />", guid))
 		c.mu.Lock()
 		delete(c.queues, guid)
+		c.closed[guid] = true
 		c.mu.Unlock()
 		return err
 	}
 	return c.send(ctx, guid, "SignalAck", fmt.Sprintf("<Signal PSGuid='%s' />", guid))
 }
 
-// Delete closes the session and the stream.
+// Delete closes the session and the stream; the stream is closed also
+// when the server does not answer within ctx.
 func (c *Client) Delete(ctx context.Context, _ string) error {
 	err := c.send(ctx, sessionGUID, "CloseAck", fmt.Sprintf("<Close PSGuid='%s' />", sessionGUID))
 	if cerr := c.Close(); err == nil {

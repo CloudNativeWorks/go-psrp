@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/CloudNativeWorks/go-psrp/internal/outofproc"
+	"github.com/CloudNativeWorks/go-psrp/internal/transport"
 )
 
 // SSHOptions connects to PowerShell 7 through SSH (the server's sshd
@@ -93,13 +95,26 @@ func dialSSH(ctx context.Context, cfg Config) (*outofproc.Client, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	dctx, cancel := context.WithTimeout(ctx, timeout)
+	dctx, cancel := context.WithTimeout(ctx, timeout*time.Duration(1+cfg.ConnectRetries))
 	defer cancel()
-	dial := cfg.Dial
-	if dial == nil {
-		dial = (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext
+	var dial transport.Dialer
+	if cfg.Dial != nil {
+		dial = cfg.Dial
 	}
-	conn, err := dial(dctx, "tcp", addr)
+	var proxy *url.URL
+	if cfg.Proxy != nil {
+		var err error
+		if proxy, err = cfg.Proxy(&url.URL{Scheme: "ssh", Host: addr}); err != nil {
+			return nil, fmt.Errorf("psrp: proxy: %w", err)
+		}
+	}
+	var conn net.Conn
+	var err error
+	if proxy != nil {
+		conn, err = transport.ConnectVia(dctx, dial, cfg.ConnectRetries, cfg.Logger, proxy, addr)
+	} else {
+		conn, err = transport.Dial(dctx, dial, cfg.ConnectRetries, cfg.Logger, addr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("psrp: ssh connect %s: %w", addr, err)
 	}
@@ -130,6 +145,10 @@ func dialSSH(ctx context.Context, cfg Config) (*outofproc.Client, error) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 	client := ssh.NewClient(sc, chans, reqs)
+	// Opening the session and its subsystem are bounded by the dial
+	// timeout and ctx too: a server that never answers ends the client.
+	stopOpen := context.AfterFunc(dctx, func() { _ = client.Close() })
+	defer stopOpen()
 	sess, err := client.NewSession()
 	if err != nil {
 		_ = client.Close()
@@ -149,6 +168,9 @@ func dialSSH(ctx context.Context, cfg Config) (*outofproc.Client, error) {
 	if err := sess.RequestSubsystem(sub); err != nil {
 		_ = client.Close()
 		return nil, fmt.Errorf("psrp: ssh subsystem %q: %w", sub, err)
+	}
+	if !stopOpen() {
+		return nil, fmt.Errorf("psrp: ssh %s: %w", addr, context.Cause(dctx))
 	}
 	return outofproc.New(stdout, stdin, closerFunc(func() error {
 		_ = sess.Close()

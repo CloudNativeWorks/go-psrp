@@ -322,6 +322,10 @@ func (ps *PowerShell) InvokeStream(ctx context.Context, input iter.Seq[any]) (*R
 		var batch []any
 		size := 0
 		for v := range input {
+			if wctx.Err() != nil {
+				err = wctx.Err()
+				break
+			}
 			batch = append(batch, v)
 			if size += valueSize(v); size >= pl.pool.frag.MaxSize || len(batch) >= 1000 {
 				if err = pl.Write(wctx, batch...); err != nil {
@@ -340,8 +344,14 @@ func (ps *PowerShell) InvokeStream(ctx context.Context, input iter.Seq[any]) (*R
 	}()
 	res, err := pl.Wait(ctx)
 	cancel()
-	if e := <-werr; e != nil && err == nil && !errors.Is(e, context.Canceled) {
-		err = fmt.Errorf("psrp: pipeline input: %w", e)
+	// A writer still waiting on its sequence (a slow producer) is not
+	// waited for: it stops at its next value.
+	select {
+	case e := <-werr:
+		if e != nil && err == nil && !errors.Is(e, context.Canceled) {
+			err = fmt.Errorf("psrp: pipeline input: %w", e)
+		}
+	default:
 	}
 	return res, err
 }

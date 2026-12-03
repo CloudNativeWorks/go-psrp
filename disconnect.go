@@ -102,9 +102,6 @@ func ListPools(ctx context.Context, cfg Config) ([]PoolInfo, error) {
 	if cfg.SSH != nil || len(cfg.Process) > 0 {
 		return nil, errWinRMOnly
 	}
-	if cfg.SSH != nil || len(cfg.Process) > 0 {
-		return nil, errWinRMOnly
-	}
 	p, err := newPool(cfg)
 	if err != nil {
 		return nil, err
@@ -168,6 +165,9 @@ func parseDuration(s string) time.Duration {
 // RunspacePool.Pipeline. Config must name the same server, user and
 // session configuration.
 func Connect(ctx context.Context, cfg Config, poolID string) (*RunspacePool, error) {
+	if cfg.SSH != nil || len(cfg.Process) > 0 {
+		return nil, errWinRMOnly
+	}
 	id, err := clixml.ParseGUID(poolID)
 	if err != nil {
 		return nil, fmt.Errorf("psrp: pool id: %w", err)

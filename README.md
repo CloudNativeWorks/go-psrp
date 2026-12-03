@@ -286,7 +286,8 @@ n, err = pool.FetchFile(ctx, `C:\inetpub\logs\LogFiles\W3SVC1\u_ex261203.log`, o
 
 Both run a script on the server, so the endpoint must allow scripts
 (not a JEA endpoint). A broken source or connection leaves an existing
-target file as it was. Measured over a 180 ms round-trip link to
+target file of `CopyFile` as it was; `FetchFile` writes into `w` as the
+data arrives and fails at the end if it arrived damaged. Measured over a 180 ms round-trip link to
 Windows Server 2022: 5 MiB copied in 9 s and fetched in 26 s; each
 Receive carries 128 KiB of output, so the round trip sets the pace.
 
@@ -308,8 +309,12 @@ local, err := psrp.Open(ctx, psrp.Config{Process: []string{"pwsh", "-s", "-NoLog
 
 The server's `sshd_config` needs the subsystem, as for PowerShell's own
 SSH remoting: `Subsystem powershell /usr/bin/pwsh -sshs -NoLogo -NoProfile`
-(on Windows, the path of `pwsh.exe`). Everything above works the same;
-disconnecting, `ListPools` and `Connect` are WinRM only.
+(on Windows, the path of `pwsh.exe`). Pipelines, host callbacks,
+SecureStrings, pool calls, file transfer and the rest work the same, and
+`Proxy` (with `ProxyURL`) and `ConnectRetries` apply to SSH too.
+WinRM only: disconnecting, `ListPools`, `Connect`, `Locale`/`DataLocale`,
+and the WinRM authentication settings. The out-of-process transport has
+no flow control: output nobody reads is held in memory until it is read.
 
 ### Running programs without PowerShell (WinRS)
 
@@ -469,13 +474,16 @@ RC4-only accounts), named-pipe and Hyper-V socket transports.
 
 ## Compatibility
 
-Tested with Windows PowerShell 5.1 (protocol 2.3) on:
+Tested with Windows PowerShell 5.1 (protocol 2.3), and with PowerShell 7
+over SSH and as a local process (7.4 in a container, 7.6 in CI), on:
 
 - Windows Server 2022: NTLM, Kerberos, CredSSP (NTLM and Kerberos
   inside) and client certificates over HTTP and HTTPS, a JEA endpoint,
   host callbacks, large data, cancellation, parallel pipelines.
 - Windows Server 2016: NTLM over HTTP and HTTPS, host callbacks, large
   data, cancellation, parallel pipelines.
+- Linux (PowerShell 7): out-of-process transport over SSH (password and
+  key) and as a local `pwsh -s`.
 
 ## Testing
 
@@ -483,16 +491,21 @@ Tested with Windows PowerShell 5.1 (protocol 2.3) on:
 server side, and the messages are compared byte for byte with what
 [pypsrp](https://github.com/jborean93/pypsrp) sends. With
 `GOPSRP_PYTHON` pointing to a Python that has
-[pyspnego](https://github.com/jborean93/pyspnego), the NTLM code is also
-checked against pyspnego's acceptor.
+[pyspnego](https://github.com/jborean93/pyspnego), the NTLM and CredSSP
+code is also checked against pyspnego's acceptor. With `GOPSRP_PWSH` set
+to a local PowerShell 7, the out-of-process and SSH transports (an SSH
+server in the test runs the subsystem) and file transfer run against it;
+CI does this on Linux, macOS and Windows.
 
-Live tests run against a real host when these are set:
+Live tests run against a real host when these are set (all but the
+`GOPSRP_PWSH` and `GOPSRP_SSH_*` ones also need `GOPSRP_HOST`,
+`GOPSRP_USER` and `GOPSRP_PASSWORD`; `GOPSRP_DEBUG` prints debug logs):
 
 | Variable | Meaning |
 |---|---|
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM tests over HTTP and HTTPS |
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos tests (password and keytab) |
-| `GOPSRP_KRB_CCACHE` | Kerberos with a credential cache made by `kinit` |
+| `GOPSRP_KRB_CCACHE` | Kerberos with a credential cache made by `kinit` (with `GOPSRP_KRB_HOST`) |
 | `GOPSRP_PWSH` | A local PowerShell 7 (`pwsh`, or e.g. `docker run --rm -i <image> pwsh`) for the out-of-process transport |
 | `GOPSRP_SSH_HOST`, `GOPSRP_SSH_PORT`, `GOPSRP_SSH_USER`, `GOPSRP_SSH_PASSWORD`, `GOPSRP_SSH_HOSTKEY`, `GOPSRP_SSH_KEY` | PowerShell 7 over SSH |
 | `GOPSRP_CREDSSP_SHARE` | CredSSP tests: a UNC path on another machine (needs CredSSP allowed on the server); with the Kerberos variables also CredSSP with Kerberos inside |
