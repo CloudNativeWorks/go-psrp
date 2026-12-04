@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CloudNativeWorks/go-psrp/clixml"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -760,5 +761,85 @@ func TestStressSSH(t *testing.T) {
 	}
 	wg.Wait()
 	t.Logf("SSH: %d ok, %d bad in %v", ok.Load(), bad.Load(), time.Since(start))
+	settle(t, base)
+}
+
+// A JEA endpoint (GOPSRP_JEA_ENDPOINT, testdata/jea) under load: pools at
+// once, calls cancelled at random, and a network that resets and
+// black-holes connections. Answers that arrive are exact, runspaces come
+// back, and nothing is left behind.
+func TestStressJEA(t *testing.T) {
+	cfg := stressConfig(t)
+	endpoint := os.Getenv("GOPSRP_JEA_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("GOPSRP_JEA_ENDPOINT not set")
+	}
+	cfg.ConfigurationName = endpoint
+	base := runtime.NumGoroutine()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	var ok, cancelled, failed atomic.Int64
+	var wg sync.WaitGroup
+	for i := range stressScale(6) {
+		wg.Go(func() {
+			c := cfg
+			c.MaxRunspaces = 2
+			if i%2 == 1 { // half of the pools on a broken network
+				d := &faultDialer{latency: 20 * time.Millisecond, resetProb: 0.3, stallProb: 0.1, rnd: rand.New(rand.NewPCG(uint64(i), uint64(time.Now().UnixNano())))}
+				c.Dial, c.RequestTimeout, c.OperationTimeout = d.Dial, 30*time.Second, 10*time.Second
+			}
+			pool, err := Open(ctx, c)
+			if err != nil {
+				if i%2 == 0 {
+					t.Errorf("pool %d: %v", i, err)
+				}
+				failed.Add(1)
+				return
+			}
+			defer func() {
+				cctx, cc := context.WithTimeout(context.Background(), time.Minute)
+				_ = pool.Close(cctx)
+				cc()
+			}()
+			for r := range 8 {
+				blob := make([]byte, 50_000+r)
+				blob[r] = byte(i)
+				res, err := pool.PowerShell().AddCommand("Get-GoPsrpBytes").AddParameter("Data", blob).Invoke(ctx)
+				switch {
+				case err != nil && i%2 == 1:
+					failed.Add(1)
+					continue
+				case err != nil:
+					t.Errorf("pool %d: %v", i, err)
+					continue
+				}
+				if v, _ := res.Output[0].(*clixml.Object).Property("Length"); v != int32(len(blob)) {
+					t.Errorf("pool %d: length %v", i, v)
+				}
+				ok.Add(1)
+				cctx, cc := context.WithTimeout(ctx, time.Duration(rand.IntN(1500))*time.Millisecond)
+				if _, err := pool.PowerShell().AddCommand("Start-GoPsrpSleep").AddParameter("Seconds", int32(3)).Invoke(cctx); err != nil {
+					cancelled.Add(1)
+				}
+				cc()
+			}
+			if i%2 == 0 {
+				deadline := time.Now().Add(time.Minute)
+				for {
+					free, err := pool.AvailableRunspaces(ctx)
+					if err == nil && free == 2 {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Errorf("pool %d: %d of 2 runspaces free (%v)", i, free, err)
+						break
+					}
+					time.Sleep(time.Second)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	t.Logf("JEA: %d ok, %d cancelled, %d failed on the broken network", ok.Load(), cancelled.Load(), failed.Load())
 	settle(t, base)
 }

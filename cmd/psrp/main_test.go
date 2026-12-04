@@ -144,3 +144,13 @@ func TestConfigProxyAndKeytab(t *testing.T) {
 		t.Fatal("bad proxy URL accepted")
 	}
 }
+
+// A library error is printed with one "psrp:" prefix, not two.
+func TestErrorPrefixOnce(t *testing.T) {
+	t.Setenv("PSRP_PASSWORD", "p")
+	var out, errOut strings.Builder
+	code := run([]string{"-host", "127.0.0.1", "-port", "1", "-user", "u", "-timeout", "5s", "Get-Date"}, strings.NewReader(""), &out, &errOut)
+	if code == 0 || !strings.HasPrefix(errOut.String(), "psrp: ") || strings.Contains(errOut.String(), "psrp: psrp:") {
+		t.Fatalf("%d %q", code, errOut.String())
+	}
+}

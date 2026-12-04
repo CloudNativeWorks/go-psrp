@@ -12,6 +12,23 @@ import (
 	"strings"
 )
 
+// ErrScriptsNotAllowed reports an endpoint that runs no scripts or limits
+// them (a JEA endpoint in NoLanguage mode, or ConstrainedLanguage):
+// CopyFile and FetchFile run a script and need a FullLanguage endpoint.
+var ErrScriptsNotAllowed = errors.New("the endpoint does not allow the script file transfer runs (JEA or ConstrainedLanguage; it needs FullLanguage)")
+
+// languageHint adds ErrScriptsNotAllowed to a refusal of the language mode.
+func languageHint(err error) error {
+	var pe *PipelineError
+	if errors.As(err, &pe) && pe.Record != nil {
+		id := pe.Record.FullyQualifiedErrorID
+		if id == "ScriptsNotAllowed" || strings.Contains(id, "ConstrainedLanguage") {
+			return fmt.Errorf("%w: %w", ErrScriptsNotAllowed, err)
+		}
+	}
+	return err
+}
+
 // fileChunk is the size of one piece of a copied file: one input or
 // output object, well below the server's MaximumReceivedObjectSizeMB.
 const fileChunk = 1 << 20
@@ -122,7 +139,7 @@ func (p *RunspacePool) CopyFile(ctx context.Context, r io.Reader, path string) (
 	if werr != nil || out.err != nil {
 		p.cleanupCopy(context.WithoutCancel(ctx), path, suffix)
 		if out.err != nil && (werr == nil || !errors.Is(out.err, ErrStopped)) {
-			return 0, fmt.Errorf("psrp: copy to %s: %w", path, out.err)
+			return 0, fmt.Errorf("psrp: copy to %s: %w", path, languageHint(out.err))
 		}
 		return 0, fmt.Errorf("psrp: copy to %s: %w", path, werr)
 	}
@@ -180,7 +197,7 @@ func (p *RunspacePool) FetchFile(ctx context.Context, path string, w io.Writer) 
 	var want string
 	for ev, err := range p.PowerShell().AddScript(fetchScript).AddParameter("Path", path).AddParameter("Chunk", int32(fileChunk)).Events(ctx) {
 		if err != nil {
-			return n, fmt.Errorf("psrp: fetch %s: %w", path, err)
+			return n, fmt.Errorf("psrp: fetch %s: %w", path, languageHint(err))
 		}
 		switch ev.Stream {
 		case StreamOutput:

@@ -44,6 +44,9 @@ type fakeServer struct {
 	// neverOpen leaves the pool short of the Opened state.
 	neverOpen   bool
 	noKeyAnswer bool // the session key exchange is never answered
+	// goneAfterCreate removes the shell right after creating it, as WinRM
+	// does with a session configuration that cannot start.
+	goneAfterCreate bool
 	// maxRequest refuses larger requests with HTTP 413, as WinRM does
 	// past MaxEnvelopeSizekb; refused counts them.
 	maxRequest   int
@@ -168,6 +171,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "Create":
 		f.shellID = fakeShellID
+		f.disconnected = f.goneAfterCreate // Receive answers "not found"
 		raw, _ := base64.StdEncoding.DecodeString(req.Body.Creation)
 		msgs, err := f.poolDef.Feed(raw)
 		if err != nil || len(msgs) != 2 {

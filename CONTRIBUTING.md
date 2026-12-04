@@ -21,7 +21,7 @@ skipped otherwise (the Windows ones also need `GOPSRP_HOST`,
 |---|---|
 | `GOPSRP_HOST`, `GOPSRP_USER`, `GOPSRP_PASSWORD` | NTLM over HTTP and HTTPS, host callbacks, large data, concurrency |
 | `GOPSRP_KRB_HOST`, `GOPSRP_KRB_REALM`, `GOPSRP_KRB_KDC` | Kerberos (use `GODEBUG=netdns=go` on macOS for `/etc/hosts` names) |
-| `GOPSRP_JEA_ENDPOINT` | JEA, see [testdata/jea](testdata/jea/README.md) |
+| `GOPSRP_JEA_ENDPOINT` | JEA, see [testdata/jea](testdata/jea/README.md); `GOPSRP_JEA_NOROLE_ENDPOINT`, `GOPSRP_JEA_BROKEN_ENDPOINT`, `GOPSRP_JEA_CLM_ENDPOINT` for the other endpoints there |
 | `GOPSRP_CREDSSP_SHARE` | CredSSP and the second hop (CredSSP allowed on the server) |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate authentication |
 | `GOPSRP_KRB_CCACHE` | Kerberos with a `kinit` credential cache (with `GOPSRP_KRB_HOST`) |

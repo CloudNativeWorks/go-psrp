@@ -511,7 +511,34 @@ v, ok := o.Property("Length")
   they can take typed parameters such as `byte[]` and `SecureString`.
 - Without `Config.HostUI` commands that prompt (`Read-Host`,
   confirmations) fail instead of hanging; pass `-Confirm:$false` or set a
-  `HostUI`.
+  `HostUI`. With one, prompts from inside the endpoint reach it like on
+  any other: `Read-Host` (`ReadLine`; with `-Prompt` it is `Prompt`),
+  `Read-Host -AsSecureString`, `Get-Credential`, choices, `Write-Host` and
+  progress. Cancelling ctx while the server waits for an answer stops the
+  pipeline and frees its runspace.
+- `VisibleCmdlets` entries with parameter restrictions answer a value
+  outside them with `ParameterArgumentValidationError` and a parameter
+  they hide with `NamedParameterNotFound`; a module-qualified name
+  (`Module\Command`) does not get around them (`CommandNotFoundException`).
+  `VisibleExternalCommands` run by full path or by file name.
+- `CopyFile` and `FetchFile` run a script, so they return an error
+  wrapping `ErrScriptsNotAllowed` on JEA and on `ConstrainedLanguage`
+  endpoints.
+- `ResetRunspaceState` keeps the role's commands; like on any endpoint it
+  needs a pool of one runspace. Pool calls, disconnecting, `ListPools` and
+  `Connect` work on JEA endpoints as on others.
+- A user the endpoint gives no role gets `Access is denied` (WinRM error
+  5) from `Open`. An endpoint that cannot start (for example its role
+  capability imports a module that is missing) fails `Open` with a
+  `*PoolError` carrying the server's reason; measured on Windows Server
+  2022, WinRM sometimes removes the shell before that reason can be read,
+  and `Open` then says the server ended the pool while it was opening.
+- `exit` inside a role function ends that pipeline quietly; the pool goes
+  on.
+
+Measured on Windows Server 2022 and 2016 with the endpoints of
+[testdata/jea](testdata/jea/README.md), under load and on a network that
+drops connections too.
 
 ## Security notes
 
@@ -567,7 +594,7 @@ Live tests run against a real host when these are set (all but the
 | `GOPSRP_SSH_HOST`, `GOPSRP_SSH_PORT`, `GOPSRP_SSH_USER`, `GOPSRP_SSH_PASSWORD`, `GOPSRP_SSH_HOSTKEY`, `GOPSRP_SSH_KEY` | PowerShell 7 over SSH |
 | `GOPSRP_CREDSSP_SHARE` | CredSSP tests: a UNC path on another machine (needs CredSSP allowed on the server); with the Kerberos variables also CredSSP with Kerberos inside |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate test (certificate mapped to that local account) |
-| `GOPSRP_JEA_ENDPOINT` | JEA test (endpoint set up as in [testdata/jea](testdata/jea/README.md)) |
+| `GOPSRP_JEA_ENDPOINT` | JEA tests (endpoint set up as in [testdata/jea](testdata/jea/README.md)); `GOPSRP_JEA_NOROLE_ENDPOINT`, `GOPSRP_JEA_BROKEN_ENDPOINT` and `GOPSRP_JEA_CLM_ENDPOINT` add the other endpoints described there |
 | `GOPSRP_STRESS` | Stress tests with the live variables: pools and pipelines at once, cancel storms, a streamed large answer (memory), a network that resets and black-holes connections (no command runs twice), a slow link, disconnect loops, WinRS, and SSH with the `GOPSRP_SSH_*` variables. `GOPSRP_STRESS_SCALE` multiplies their sizes; `GOPSRP_STRESS_SLOW` adds a 2.5-minute idle-connection test |
 | `GOPSRP_STRESS_SERVER` | Tests that lower the host's WinRM limits (`MaxEnvelopeSizekb`, shell, operation and memory quotas) and restart WinRM, then put every value back: use a test machine |
 

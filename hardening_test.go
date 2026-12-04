@@ -441,3 +441,66 @@ func TestSmallServerEnvelope(t *testing.T) {
 		t.Fatalf("%d requests refused, want only the first", f.refused)
 	}
 }
+
+// ResetRunspaceState on a pool of more than one runspace is refused by the
+// server (measured on Windows PowerShell 5.1, JEA too): the client says
+// why without asking.
+func TestResetNeedsOneRunspace(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	cfg.MaxRunspaces = 2
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+	err = pool.ResetRunspaceState(ctx)
+	if err == nil || !strings.Contains(err.Error(), "one runspace") {
+		t.Fatalf("%v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.resets != 0 {
+		t.Fatalf("%d reset requests sent", f.resets)
+	}
+}
+
+func TestPoolErrorNamesTheState(t *testing.T) {
+	err := &PoolError{State: "5", Record: &ErrorRecord{Message: "module missing"}}
+	if got := err.Error(); !strings.Contains(got, "runspace pool broken") {
+		t.Fatalf("%q", got)
+	}
+}
+
+// File transfer on an endpoint that does not run scripts says so.
+func TestLanguageHint(t *testing.T) {
+	for id, want := range map[string]bool{
+		"ScriptsNotAllowed": true,
+		"MethodInvocationNotSupportedInConstrainedLanguage": true,
+		"CommandNotFoundException":                          false,
+	} {
+		err := languageHint(&PipelineError{Record: &ErrorRecord{FullyQualifiedErrorID: id, Message: "m"}})
+		if errors.Is(err, ErrScriptsNotAllowed) != want {
+			t.Errorf("%s: %v", id, err)
+		}
+		var pe *PipelineError
+		if !errors.As(err, &pe) {
+			t.Errorf("%s: the pipeline error is lost", id)
+		}
+	}
+}
+
+// A pool the server ends while it opens (WinRM removes the shell of a
+// session configuration that cannot start, sometimes before its reason
+// was read) is reported as such.
+func TestPoolEndedWhileOpening(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	f.goneAfterCreate = true
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := Open(ctx, cfg)
+	if err == nil || !strings.Contains(err.Error(), "ended the pool while it was opening") {
+		t.Fatalf("%v", err)
+	}
+}

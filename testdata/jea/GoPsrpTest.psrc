@@ -1,7 +1,11 @@
 @{
   GUID = 'a3f0c2d4-5b6e-4f70-8a91-b2c3d4e5f607'
-  VisibleCmdlets = 'Measure-Object', 'Get-Date'
-  VisibleFunctions = 'Get-GoPsrpBytes', 'Test-GoPsrpSecret', 'Write-GoPsrpStreams', 'Get-GoPsrpWho'
+  VisibleCmdlets = 'Measure-Object', 'Get-Date', @{ Name = 'Get-Service'; Parameters = @{ Name = 'Name'; ValidateSet = 'WinRM', 'EventLog' } }
+  VisibleExternalCommands = 'C:\Windows\System32\whoami.exe'
+  VisibleFunctions = 'Get-GoPsrpBytes', 'Test-GoPsrpSecret', 'Write-GoPsrpStreams', 'Get-GoPsrpWho',
+    'Read-GoPsrpLine', 'Read-GoPsrpPrompt', 'Read-GoPsrpSecret', 'Read-GoPsrpCredential', 'Read-GoPsrpChoice', 'Write-GoPsrpHost',
+    'New-GoPsrpSecret', 'Test-GoPsrpCredential', 'Stop-GoPsrp', 'Get-GoPsrpBig', 'Start-GoPsrpSleep',
+    'Get-GoPsrpTyped', 'Get-GoPsrpNested', 'Add-GoPsrpInput', 'Write-GoPsrpLargeError'
   FunctionDefinitions = @(
     @{ Name = 'Get-GoPsrpBytes'; ScriptBlock = { param([Parameter(Mandatory)][byte[]]$Data)
         [pscustomobject]@{ Length = $Data.Length; Sha256 = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($Data)).Replace('-','') } } }
@@ -13,5 +17,50 @@
         Write-Warning 'w1'; Write-Verbose 'v1' -Verbose; Write-Information 'i1'; Write-Error 'e1'; 'out1' } }
     @{ Name = 'Get-GoPsrpWho'; ScriptBlock = {
         [pscustomobject]@{ User = [Security.Principal.WindowsIdentity]::GetCurrent().Name; Language = $ExecutionContext.SessionState.LanguageMode.ToString() } } }
+
+    # Host calls made from inside the endpoint.
+    @{ Name = 'Read-GoPsrpLine'; ScriptBlock = { 'got:' + (Read-Host) } }
+    @{ Name = 'Read-GoPsrpPrompt'; ScriptBlock = { 'got:' + (Read-Host -Prompt 'Your line') } }
+    @{ Name = 'Read-GoPsrpSecret'; ScriptBlock = { $s = Read-Host -AsSecureString
+        $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
+        try { 'secret:' + [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) } } }
+    @{ Name = 'Read-GoPsrpCredential'; ScriptBlock = { $c = $Host.UI.PromptForCredential('Sign in', 'Credentials please', 'someone', '')
+        if ($c) { 'cred:' + $c.UserName + ':' + $c.GetNetworkCredential().Password } else { 'cred:none' } } }
+    @{ Name = 'Read-GoPsrpChoice'; ScriptBlock = {
+        $choices = [Management.Automation.Host.ChoiceDescription[]]@('&Yes', '&No', '&Maybe')
+        'choice:' + $Host.UI.PromptForChoice('Pick', 'Which one?', $choices, 1) } }
+    @{ Name = 'Write-GoPsrpHost'; ScriptBlock = {
+        for ($i = 1; $i -le 3; $i++) { Write-Progress -Activity 'Working' -Status "step $i" -PercentComplete ($i * 33) }
+        Write-Progress -Activity 'Working' -Completed
+        Write-Host 'to the host' -ForegroundColor Yellow
+        'done' } }
+
+    # Values in and out.
+    @{ Name = 'New-GoPsrpSecret'; ScriptBlock = { ConvertTo-SecureString 'çıktı-sırrı' -AsPlainText -Force } }
+    @{ Name = 'Test-GoPsrpCredential'; ScriptBlock = { param([Parameter(Mandatory)][pscredential]$Credential)
+        $Credential.UserName + '|' + $Credential.GetNetworkCredential().Password } }
+    @{ Name = 'Get-GoPsrpTyped'; ScriptBlock = { param([int]$Number, [datetime]$When, [hashtable]$Table, [string[]]$List,
+          [ValidateSet('Red', 'Green')][string]$Color, [switch]$Flag, [guid]$Id, [timespan]$Span, [uri]$Link)
+        [pscustomobject]@{ Number = $Number; NumberType = $Number.GetType().Name; When = $(if ($When) { $When.ToUniversalTime().ToString('o') })
+          Keys = ($Table.Keys | Sort-Object) -join ','; Count = $List.Count; Color = $Color; Flag = [bool]$Flag
+          Id = "$Id"; Span = $Span.TotalSeconds; Link = "$Link" } } }
+    @{ Name = 'Get-GoPsrpNested'; ScriptBlock = {
+        $o = [pscustomobject]@{ Name = 'outer'; Inner = [pscustomobject]@{ Name = 'inner'; List = 1, 2, 3; Map = @{ a = 1; b = 'two' } } }
+        $o; @{ key = 'value'; nested = @{ deep = $true } }; ,@(1, 'two', $null, 3.5) } }
+    @{ Name = 'Add-GoPsrpInput'; ScriptBlock = { param([Parameter(ValueFromPipeline)]$InputObject)
+        begin { $n = 0; $sum = 0 } process { $n++; $sum += [int]$InputObject } end { [pscustomobject]@{ Count = $n; Sum = $sum } } } }
+
+    # Failures and size.
+    @{ Name = 'Stop-GoPsrp'; ScriptBlock = { [CmdletBinding()] param([string]$How = 'throw')
+        switch ($How) {
+          'throw' { throw 'çöktü: deliberately' }
+          'terminating' { $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('terminating on purpose'), 'GoPsrpStop', 'InvalidOperation', 'target-object')) }
+          'stop' { Write-Error 'stop preference' -ErrorAction Stop }
+          'exit' { exit 3 } } } }
+    @{ Name = 'Get-GoPsrpBig'; ScriptBlock = { param([int]$Count = 1000, [int]$Size = 100)
+        $s = 'x' * $Size; for ($i = 0; $i -lt $Count; $i++) { "$i $s" } } }
+    @{ Name = 'Start-GoPsrpSleep'; ScriptBlock = { param([int]$Seconds = 30)
+        for ($i = 0; $i -lt $Seconds; $i++) { Start-Sleep -Seconds 1 }; 'slept' } }
+    @{ Name = 'Write-GoPsrpLargeError'; ScriptBlock = { Write-Error ('e' * 300000); 'after' } }
   )
 }

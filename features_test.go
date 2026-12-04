@@ -74,6 +74,13 @@ func TestFakePoolCalls(t *testing.T) {
 	if err := pool.SetMinRunspaces(ctx, 9); err == nil {
 		t.Fatal("refusal not reported")
 	}
+	// A reset needs a pool of one runspace (the server refuses more).
+	if err := pool.ResetRunspaceState(ctx); err == nil {
+		t.Fatal("reset of 4 runspaces accepted")
+	}
+	if err := pool.SetMaxRunspaces(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
 	if err := pool.ResetRunspaceState(ctx); err != nil {
 		t.Fatal(err)
 	}

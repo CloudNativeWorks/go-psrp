@@ -28,6 +28,9 @@ Changed (behaviour existing code may notice):
 - `Config.MaxConnections` defaults to 32 (was 4), and reads (Receive
   long polls) may hold all but two connections, kept for the requests
   that answer at once.
+- `PoolError` messages name the state ("runspace pool broken: ...")
+  instead of its number ("runspace pool state 5: ..."); `PoolError.State`
+  is unchanged.
 
 Added:
 
@@ -51,8 +54,9 @@ Added:
 - Streaming pipeline input: `StartWithInput` + `Pipeline.Write` /
   `CloseInput`, and `InvokeStream` from an `iter.Seq`.
 - `SetMaxRunspaces`, `SetMinRunspaces`, `AvailableRunspaces`,
-  `ResetRunspaceState`, and `UserEvents` for forwarded events (after a
-  reset, Windows PowerShell 5.1 no longer forwards them, measured).
+  `ResetRunspaceState` (a pool of one runspace only: the server refuses
+  more, measured), and `UserEvents` for forwarded events (after a reset,
+  Windows PowerShell 5.1 no longer forwards them, measured).
 - `Config.ApartmentState` (STA asks for threads of the pool's own),
   `ThreadOptions`, `ApplicationArguments`, `Locale`, `DataLocale`.
 - `clixml.PSCredential`.
@@ -73,7 +77,9 @@ Added:
   one shell may run at once; their starts take turns (Windows Server
   2016 otherwise left one in a few hundred waiting for stdin for ever).
 - `CopyFile` and `FetchFile`: file transfer in 1 MiB pieces checked with
-  SHA-256; a copy only replaces the target once it arrived whole.
+  SHA-256; a copy only replaces the target once it arrived whole. On a
+  JEA or ConstrainedLanguage endpoint they fail with an error wrapping
+  `ErrScriptsNotAllowed`.
 
 Fixed (found by a review of the whole library):
 
@@ -123,6 +129,11 @@ Fixed (found by stress tests against Windows Server 2022 and 2016):
   other operations to finish and goes again (it was not carried out).
 - A request that failed because ctx ended while the connection was being
   made reports the ctx's error, not the dialer's "i/o timeout".
+- A pool the server ends while it opens (a session configuration that
+  cannot start, such as a JEA role importing a missing module) sometimes
+  failed with only "the shell was not found" when WinRM removed the shell
+  before its reason was read; the error now says what happened.
+- The `psrp` tool printed errors with a doubled "psrp: psrp:" prefix.
 - A request the server does not answer within `RequestTimeout` says so
   ("no answer from the server within 50s (RequestTimeout)") instead of a
   bare "context deadline exceeded"; it is still a

@@ -281,12 +281,19 @@ func (p *RunspacePool) ResetRunspaceState(ctx context.Context) error {
 	if !versionAtLeast(p.ProtocolVersion, 2, 3) {
 		return fmt.Errorf("psrp: ResetRunspaceState needs protocol 2.3, the server speaks %s", p.ProtocolVersion)
 	}
+	p.mu.Lock()
+	maxRS := p.cfg.MaxRunspaces
+	p.mu.Unlock()
+	if maxRS > 1 {
+		// Measured: the server refuses it (Windows PowerShell 5.1, JEA too).
+		return fmt.Errorf("psrp: ResetRunspaceState needs a pool of one runspace (MaxRunspaces is %d)", maxRS)
+	}
 	v, err := p.poolCall(ctx, psrpmsg.ResetRunspaceState, "ci")
 	if err != nil {
 		return err
 	}
 	if ok, _ := v.(bool); !ok {
-		return errors.New("psrp: the server did not reset the runspace state")
+		return errors.New("psrp: the server did not reset the runspace state (it resets only a pool of one runspace)")
 	}
 	return nil
 }

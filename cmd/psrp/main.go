@@ -104,7 +104,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if errors.As(err, &ec) {
 			return int(ec)
 		}
-		fmt.Fprintln(stderr, "psrp:", err)
+		// Library errors already start with "psrp:"; the tool's own do not.
+		msg := err.Error()
+		if !strings.HasPrefix(msg, "psrp: ") {
+			msg = "psrp: " + msg
+		}
+		fmt.Fprintln(stderr, msg)
 		return 1
 	}
 	return 0

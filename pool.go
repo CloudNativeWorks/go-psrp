@@ -111,6 +111,10 @@ func requestContext(ctx context.Context, d time.Duration) (context.Context, cont
 	return context.WithTimeoutCause(ctx, d, noAnswerError{d})
 }
 
+// shellGone is the WinRM error a request for a shell or command that no
+// longer exists gets (ERROR_WSMAN_INVALID_SHELLID... 0x8033805B).
+const shellGone = 2150858843
+
 // closeAfterFailure closes the pool when opening it failed: not bound to
 // ctx (it may be what ended), but at most 15 seconds.
 func (p *RunspacePool) closeAfterFailure(ctx context.Context) {
@@ -262,6 +266,14 @@ func (p *RunspacePool) open(ctx context.Context) error {
 		msgs, _, err := p.receive(ctx, "", &defrag)
 		if err != nil {
 			p.closeAfterFailure(ctx)
+			var f *wsman.Fault
+			if errors.As(err, &f) && f.WSManCode == shellGone {
+				// Measured with a JEA endpoint whose module is missing: the
+				// server reports the pool broken and removes the shell at
+				// once; a Receive that comes after the removal gets only
+				// this fault, and the reason is gone with the shell.
+				return fmt.Errorf("psrp: open runspace pool: the server ended the pool while it was opening and its reason was lost (a session configuration that cannot start, e.g. one whose module is missing, does this): %w", err)
+			}
 			return fmt.Errorf("psrp: open runspace pool: %w", err)
 		}
 		for _, m := range msgs {
@@ -349,7 +361,14 @@ type PoolError struct {
 }
 
 func (e *PoolError) Error() string {
-	return "psrp: runspace pool state " + e.State + ": " + e.Record.Error()
+	state := e.State
+	switch e.State {
+	case fmt.Sprint(poolBroken):
+		state = "broken"
+	case fmt.Sprint(poolClosed):
+		state = "closed"
+	}
+	return "psrp: runspace pool " + state + ": " + e.Record.Error()
 }
 
 func (e *PoolError) Unwrap() error { return e.Record }
