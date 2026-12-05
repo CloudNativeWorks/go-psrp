@@ -153,6 +153,11 @@ func (pl *Pipeline) Events(ctx context.Context) iter.Seq2[Event, error] {
 						hostCmd = ""
 					}
 					if err := p.hostCall(ctx, m, hostCmd); err != nil {
+						if ctx.Err() != nil {
+							// Ended while the server waited for the host's
+							// answer: that is what to report.
+							err = fmt.Errorf("psrp: %w (while the server waited for an answer from Config.HostUI)", context.Cause(ctx))
+						}
 						yield(Event{}, err)
 						return
 					}

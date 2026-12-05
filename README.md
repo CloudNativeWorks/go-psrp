@@ -535,6 +535,17 @@ v, ok := o.Property("Length")
   and `Open` then says the server ended the pool while it was opening.
 - `exit` inside a role function ends that pipeline quietly; the pool goes
   on.
+- A function declared without `[CmdletBinding()]` takes a parameter it
+  does not have without complaint (PowerShell puts it in `$args`); give
+  role functions `[CmdletBinding()]` to have unknown parameters refused.
+- Errors that an endpoint's limits cause say what to do: a refused `Open`
+  names the session configuration and what to check (its permissions or
+  `RoleDefinitions`, or that no endpoint has that name); a pipeline error
+  from a script on a NoLanguage endpoint, a command or parameter the role
+  does not offer, ConstrainedLanguage, or a prompt without `HostUI` adds
+  the advice in brackets after the server's text. A host call the
+  `HostUI` does not implement tells the command which method was missing,
+  and a ctx that ends while the server waits for the `HostUI` says so.
 
 Measured on Windows Server 2022 and 2016 with the endpoints of
 [testdata/jea](testdata/jea/README.md), under load and on a network that

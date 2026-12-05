@@ -134,6 +134,17 @@ Fixed (found by stress tests against Windows Server 2022 and 2016):
   failed with only "the shell was not found" when WinRM removed the shell
   before its reason was read; the error now says what happened.
 - The `psrp` tool printed errors with a doubled "psrp: psrp:" prefix.
+- Errors say what to do where the server's text does not (measured
+  against JEA endpoints): a refused `Open` (access denied, unknown
+  session configuration) names the configuration and what to check;
+  pipeline errors from a script on a NoLanguage endpoint, a command or
+  parameter the endpoint does not offer, ConstrainedLanguage, or a
+  prompt without `Config.HostUI` carry advice in brackets. A host call
+  the `HostUI` does not implement tells the command which method was
+  missing ("the host does not support this call" before), a ctx ending
+  while the server waits for the `HostUI` says so ("answer host call:
+  context deadline exceeded" before), and a value that cannot be sent
+  names its command and parameter.
 - A request the server does not answer within `RequestTimeout` says so
   ("no answer from the server within 50s (RequestTimeout)") instead of a
   bare "context deadline exceeded"; it is still a

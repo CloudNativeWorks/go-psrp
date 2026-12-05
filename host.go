@@ -153,6 +153,33 @@ var hostMethodNames = map[int32]string{
 	hmPromptForChoice: "PromptForChoice",
 }
 
+// hostRefusal is what the command is told about a host call the HostUI
+// does not implement (it shows that text to the user).
+func hostRefusal(mi int32, hasHost bool) error {
+	var err error
+	if hasHost {
+		err = fmt.Errorf("%w: the command called %s, which the Config.HostUI does not implement", ErrHostNotSupported, uiMethodName(mi))
+	} else {
+		err = fmt.Errorf("%w: the command called %s and no Config.HostUI is set", ErrHostNotSupported, uiMethodName(mi))
+	}
+	if mi == hmPrompt {
+		err = fmt.Errorf("%w (PowerShell also asks this way for a mandatory parameter the command was not given)", err)
+	}
+	return err
+}
+
+// uiMethodName is the HostUI (or HostRawUI) method a host call reaches.
+func uiMethodName(mi int32) string {
+	switch mi {
+	case hmPromptForCredential1, hmPromptForCredential2:
+		return "PromptForCredential"
+	}
+	if n, ok := hostMethodNames[mi]; ok {
+		return n
+	}
+	return fmt.Sprintf("host method %d", mi)
+}
+
 // hostCall answers one RUNSPACEPOOL_HOST_CALL or PIPELINE_HOST_CALL.
 // Calls whose method returns nothing get no answer.
 func (p *RunspacePool) hostCall(ctx context.Context, m *psrpmsg.Message, cmdID string) error {
@@ -172,6 +199,9 @@ func (p *RunspacePool) hostCall(ctx context.Context, m *psrpmsg.Message, cmdID s
 	}
 	p.log.Debug("host call", "method", hostMethodNames[mi], "id", mi)
 	ret, hasReturn, callErr := p.runHostMethod(ctx, mi, params)
+	if errors.Is(callErr, ErrHostNotSupported) {
+		callErr = hostRefusal(mi, p.cfg.HostUI != nil)
+	}
 	if !hasReturn && callErr == nil {
 		return nil
 	}

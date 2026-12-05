@@ -8,6 +8,7 @@ import (
 	"iter"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/CloudNativeWorks/go-psrp/clixml"
@@ -209,9 +210,39 @@ type Result struct {
 func (r *Result) HadErrors() bool { return len(r.Errors) > 0 }
 
 // PipelineError is the terminating error of a failed pipeline.
-type PipelineError struct{ Record *ErrorRecord }
+type PipelineError struct {
+	Record *ErrorRecord
+	hint   string // what the caller can do about it, when the client knows
+}
 
-func (e *PipelineError) Error() string { return "psrp: pipeline failed: " + e.Record.Error() }
+func (e *PipelineError) Error() string {
+	s := "psrp: pipeline failed: " + e.Record.Error()
+	if e.hint != "" {
+		s += " (" + e.hint + ")"
+	}
+	return s
+}
+
+// pipelineHint says what to do about the errors an endpoint's limits
+// cause (JEA in particular), whose server text does not.
+func pipelineHint(r *ErrorRecord, hasHost bool) string {
+	id, _, _ := strings.Cut(r.FullyQualifiedErrorID, ",")
+	switch id {
+	case "ScriptsNotAllowed":
+		return "the endpoint runs only commands, as JEA endpoints do: use AddCommand instead of AddScript"
+	case "CommandNotFoundException":
+		return "the endpoint does not offer this command; a JEA endpoint offers only what its role capability exposes, and GetCommandMetadata lists them"
+	case "NamedParameterNotFound":
+		return "the command has no such parameter here; a JEA role capability can hide parameters, and GetCommandMetadata lists the ones offered"
+	case "MethodInvocationNotSupportedInConstrainedLanguage", "PropertySetterNotSupportedInConstrainedLanguage", "ConversionSupportedOnlyToCoreTypes":
+		return "the endpoint runs in ConstrainedLanguage mode"
+	case "HostFunctionNotImplemented", "HostException":
+		if !hasHost {
+			return "the command asks the user something: set Config.HostUI, or avoid the prompt (for confirmations, -Confirm:$false)"
+		}
+	}
+	return ""
+}
 
 func (e *PipelineError) Unwrap() error { return e.Record }
 
@@ -367,6 +398,22 @@ func (ps *PowerShell) validate() error {
 	return nil
 }
 
+// encodeError names the parameter whose value could not be encoded.
+func (ps *PowerShell) encodeError(err error) error {
+	for _, c := range ps.cmds {
+		for i, a := range c.args {
+			if _, e := clixml.Marshal(a.value, nil); e != nil {
+				what := fmt.Sprintf("argument %d", i)
+				if a.name != "" {
+					what = "parameter -" + a.name
+				}
+				return fmt.Errorf("psrp: %s of %s: %w", what, c.text, e)
+			}
+		}
+	}
+	return fmt.Errorf("psrp: %w", err)
+}
+
 func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (string, error) {
 	p := ps.pool
 	var typ uint32
@@ -378,13 +425,13 @@ func (ps *PowerShell) start(ctx context.Context, pid clixml.GUID, input []any) (
 	}
 	data, err := p.marshal(obj)
 	if err != nil {
-		return "", err
+		return "", ps.encodeError(err)
 	}
 	msgs := [][]byte{p.message(typ, pid, data)}
-	for _, in := range input {
+	for i, in := range input {
 		d, err := p.marshal(in)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("psrp: pipeline input item %d: %w", i, err)
 		}
 		msgs = append(msgs, p.message(psrpmsg.PipelineInput, pid, d))
 	}
@@ -514,7 +561,8 @@ func (p *RunspacePool) decode(ctx context.Context, m *psrpmsg.Message) (*Event, 
 		switch st {
 		case int32(pipelineCompleted):
 		case int32(pipelineFailed):
-			res = &PipelineError{Record: newErrorRecord(o.Object("ExceptionAsErrorRecord"))}
+			rec := newErrorRecord(o.Object("ExceptionAsErrorRecord"))
+			res = &PipelineError{Record: rec, hint: pipelineHint(rec, p.cfg.HostUI != nil)}
 		case int32(pipelineStopped):
 			res = ErrStopped
 		default:

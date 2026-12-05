@@ -111,6 +111,26 @@ func requestContext(ctx context.Context, d time.Duration) (context.Context, cont
 	return context.WithTimeoutCause(ctx, d, noAnswerError{d})
 }
 
+// openHint says what to do about a refused Open, when the server's text
+// does not: measured against JEA endpoints.
+func openHint(err error, endpoint string) string {
+	var f *wsman.Fault
+	if !errors.As(err, &f) {
+		return ""
+	}
+	name := endpoint
+	if name == "" {
+		name = "Microsoft.PowerShell"
+	}
+	switch f.WSManCode {
+	case 5: // access denied
+		return fmt.Sprintf("the user may not use the session configuration %q: its permissions, or for a JEA endpoint its RoleDefinitions, do not include the user or a group of the user", name)
+	case 2150858811: // the resource URI was not found
+		return fmt.Sprintf("the server has no session configuration named %q (Get-PSSessionConfiguration lists them)", name)
+	}
+	return ""
+}
+
 // shellGone is the WinRM error a request for a shell or command that no
 // longer exists gets (ERROR_WSMAN_INVALID_SHELLID... 0x8033805B).
 const shellGone = 2150858843
@@ -251,6 +271,9 @@ func (p *RunspacePool) open(ctx context.Context) error {
 			dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			_ = p.sh.Delete(dctx, upper(p.id))
 			dcancel()
+		}
+		if hint := openHint(err, p.cfg.ConfigurationName); hint != "" {
+			return fmt.Errorf("psrp: open runspace pool: %w (%s)", err, hint)
 		}
 		return fmt.Errorf("psrp: open runspace pool: %w", err)
 	}

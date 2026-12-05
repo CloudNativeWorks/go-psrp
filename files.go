@@ -23,7 +23,9 @@ func languageHint(err error) error {
 	if errors.As(err, &pe) && pe.Record != nil {
 		id := pe.Record.FullyQualifiedErrorID
 		if id == "ScriptsNotAllowed" || strings.Contains(id, "ConstrainedLanguage") {
-			return fmt.Errorf("%w: %w", ErrScriptsNotAllowed, err)
+			// The script is the client's own: the AddScript advice the
+			// pipeline error carries does not apply.
+			return fmt.Errorf("%w: %w", ErrScriptsNotAllowed, &PipelineError{Record: pe.Record})
 		}
 	}
 	return err

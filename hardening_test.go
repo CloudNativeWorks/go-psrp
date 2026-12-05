@@ -3,6 +3,7 @@ package psrp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -480,7 +481,7 @@ func TestLanguageHint(t *testing.T) {
 		"MethodInvocationNotSupportedInConstrainedLanguage": true,
 		"CommandNotFoundException":                          false,
 	} {
-		err := languageHint(&PipelineError{Record: &ErrorRecord{FullyQualifiedErrorID: id, Message: "m"}})
+		err := languageHint(&PipelineError{Record: &ErrorRecord{FullyQualifiedErrorID: id, Message: "m"}, hint: "use AddCommand instead of AddScript"})
 		if errors.Is(err, ErrScriptsNotAllowed) != want {
 			t.Errorf("%s: %v", id, err)
 		}
@@ -488,6 +489,27 @@ func TestLanguageHint(t *testing.T) {
 		if !errors.As(err, &pe) {
 			t.Errorf("%s: the pipeline error is lost", id)
 		}
+		// The client wrote that script: no AddScript advice.
+		if want && strings.Contains(err.Error(), "AddScript") {
+			t.Errorf("%s: %v", id, err)
+		}
+	}
+}
+
+// An unencodable value names its command and parameter.
+func TestEncodeErrorNamesTheParameter(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	_, err := pool.PowerShell().AddCommand("Echo").AddParameter("Value", "ok").AddParameter("Bad", make(chan int)).Invoke(ctx)
+	if err == nil || !strings.Contains(err.Error(), "parameter -Bad of Echo") {
+		t.Fatalf("%v", err)
+	}
+	_, err = pool.PowerShell().AddCommand("Echo").AddArgument(func() {}).Invoke(ctx)
+	if err == nil || !strings.Contains(err.Error(), "argument 0 of Echo") {
+		t.Fatalf("%v", err)
+	}
+	_, err = pool.PowerShell().AddCommand("Echo").Invoke(ctx, 1, make(chan int))
+	if err == nil || !strings.Contains(err.Error(), "pipeline input item 1") {
+		t.Fatalf("%v", err)
 	}
 }
 
@@ -501,6 +523,119 @@ func TestPoolEndedWhileOpening(t *testing.T) {
 	defer cancel()
 	_, err := Open(ctx, cfg)
 	if err == nil || !strings.Contains(err.Error(), "ended the pool while it was opening") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A host call the HostUI does not implement tells the command which method
+// is missing (the command shows that text to the user).
+func TestHostRefusalNamesTheMethod(t *testing.T) {
+	_, cfg := newFakeServer(t)
+	cfg.HostUI = &struct{ HostUIBase }{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+	res, err := pool.PowerShell().AddCommand("Ask").Invoke(ctx)
+	if err != nil || len(res.Output) != 1 {
+		t.Fatalf("%v %v", res, err)
+	}
+	if s := fmt.Sprint(res.Output[0]); !strings.Contains(s, "called ReadLine, which the Config.HostUI does not implement") {
+		t.Fatalf("%q", s)
+	}
+	// A Prompt may be PowerShell asking for a missing mandatory parameter.
+	if e := hostRefusal(hmPrompt, true); !errors.Is(e, ErrHostNotSupported) || !strings.Contains(e.Error(), "mandatory parameter") {
+		t.Errorf("%v", e)
+	}
+	if e := hostRefusal(hmPromptForCredential2, false); !strings.Contains(e.Error(), "called PromptForCredential and no Config.HostUI is set") {
+		t.Errorf("%v", e)
+	}
+}
+
+// Errors an endpoint's limits cause carry what to do about them.
+func TestPipelineHints(t *testing.T) {
+	for _, tc := range []struct {
+		id      string
+		hasHost bool
+		want    string
+	}{
+		{"ScriptsNotAllowed", true, "use AddCommand"},
+		{"CommandNotFoundException", true, "GetCommandMetadata"},
+		{"NamedParameterNotFound", true, "can hide parameters"},
+		{"MethodInvocationNotSupportedInConstrainedLanguage", true, "ConstrainedLanguage"},
+		{"HostFunctionNotImplemented,Microsoft.PowerShell.Commands.ReadHostCommand", false, "set Config.HostUI"},
+		{"HostException", false, "set Config.HostUI"},
+		{"HostException", true, ""},
+		{"ParameterArgumentValidationError,Get-Thing", true, ""},
+	} {
+		got := pipelineHint(&ErrorRecord{FullyQualifiedErrorID: tc.id}, tc.hasHost)
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%s host=%v: %q", tc.id, tc.hasHost, got)
+		}
+	}
+	e := &PipelineError{Record: &ErrorRecord{Message: "m"}, hint: "do this"}
+	if e.Error() != "psrp: pipeline failed: m (do this)" {
+		t.Errorf("%q", e.Error())
+	}
+}
+
+func TestOpenHints(t *testing.T) {
+	denied := &Fault{WSManCode: 5, Reason: "Access is denied."}
+	if h := openHint(fmt.Errorf("x: %w", denied), "GoPsrpJEA"); !strings.Contains(h, `"GoPsrpJEA"`) || !strings.Contains(h, "RoleDefinitions") {
+		t.Errorf("%q", h)
+	}
+	missing := &Fault{WSManCode: 2150858811}
+	if h := openHint(missing, ""); !strings.Contains(h, `"Microsoft.PowerShell"`) || !strings.Contains(h, "no session configuration") {
+		t.Errorf("%q", h)
+	}
+	if h := openHint(errors.New("other"), "x"); h != "" {
+		t.Errorf("%q", h)
+	}
+}
+
+// The hint reaches the error Invoke returns.
+func TestPipelineHintIsReturned(t *testing.T) {
+	_, pool, ctx := openFake(t)
+	_, err := pool.PowerShell().AddCommand("Get-Nothing").Invoke(ctx)
+	var pe *PipelineError
+	if !errors.As(err, &pe) || !strings.Contains(err.Error(), "GetCommandMetadata") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A refused Open names the session configuration and what to check.
+func TestOpenHintIsReturned(t *testing.T) {
+	f, cfg := newFakeServer(t)
+	f.refuseCreate = 5
+	cfg.ConfigurationName = "GoPsrpJEA"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := Open(ctx, cfg)
+	var fault *Fault
+	if !errors.As(err, &fault) || !strings.Contains(err.Error(), `"GoPsrpJEA"`) || !strings.Contains(err.Error(), "RoleDefinitions") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A ctx that ends while the server waits for the host's answer is reported
+// as such (it read "answer host call: context deadline exceeded").
+func TestCancelDuringHostCallSaysSo(t *testing.T) {
+	_, cfg := newFakeServer(t)
+	cfg.HostUI = waitingHost{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+	short, sc := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer sc()
+	_, err = pool.PowerShell().AddCommand("Ask").Invoke(short)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "while the server waited for an answer from Config.HostUI") {
 		t.Fatalf("%v", err)
 	}
 }

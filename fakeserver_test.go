@@ -47,6 +47,8 @@ type fakeServer struct {
 	// goneAfterCreate removes the shell right after creating it, as WinRM
 	// does with a session configuration that cannot start.
 	goneAfterCreate bool
+	// refuseCreate answers Create with a WinRM fault of this code.
+	refuseCreate uint32
 	// maxRequest refuses larger requests with HTTP 413, as WinRM does
 	// past MaxEnvelopeSizekb; refused counts them.
 	maxRequest   int
@@ -170,6 +172,11 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch action {
 	case "Create":
+		if f.refuseCreate != 0 {
+			w.WriteHeader(500)
+			fmt.Fprintf(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:f="http://schemas.microsoft.com/wbem/wsman/1/wsmanfault"><s:Header><a:RelatesTo>%s</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>s:Sender</s:Value></s:Code><s:Reason><s:Text xml:lang="">refused</s:Text></s:Reason><s:Detail><f:WSManFault Code="%d" Machine="fake"><f:Message>refused</f:Message></f:WSManFault></s:Detail></s:Fault></s:Body></s:Envelope>`, req.Header.MessageID, f.refuseCreate)
+			return
+		}
 		f.shellID = fakeShellID
 		f.disconnected = f.goneAfterCreate // Receive answers "not found"
 		raw, _ := base64.StdEncoding.DecodeString(req.Body.Creation)

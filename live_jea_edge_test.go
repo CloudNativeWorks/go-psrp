@@ -94,11 +94,31 @@ func TestLiveJEAEdges(t *testing.T) {
 		}
 		defer np.Close(context.Background())
 		start := time.Now()
-		if _, err := np.PowerShell().AddCommand("Read-GoPsrpLine").Invoke(ctx); err == nil {
-			t.Fatal("a prompt without a host succeeded")
+		// Every kind of prompt says to set Config.HostUI.
+		for _, fn := range []string{"Read-GoPsrpLine", "Read-GoPsrpPrompt", "Read-GoPsrpSecret", "Read-GoPsrpCredential", "Read-GoPsrpChoice"} {
+			if _, err := np.PowerShell().AddCommand(fn).Invoke(ctx); err == nil || !strings.Contains(err.Error(), "set Config.HostUI") {
+				t.Errorf("%s: %v", fn, err)
+			}
 		}
 		if time.Since(start) > 30*time.Second {
 			t.Fatalf("took %v", time.Since(start))
+		}
+		// A missing mandatory parameter is named (no host to ask).
+		if _, err := np.PowerShell().AddCommand("Get-GoPsrpBytes").Invoke(ctx); err == nil || !strings.Contains(err.Error(), "missing mandatory parameters: Data") {
+			t.Errorf("mandatory: %v", err)
+		}
+		// A HostUI that lacks a method names it, for every kind of call.
+		bc := base
+		bc.HostUI = &struct{ HostUIBase }{}
+		bp, err := Open(ctx, bc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bp.Close(context.Background())
+		for fn, method := range map[string]string{"Read-GoPsrpLine": "called ReadLine", "Read-GoPsrpCredential": "called PromptForCredential", "Read-GoPsrpChoice": "called PromptForChoice", "Get-GoPsrpBytes": "mandatory parameter"} {
+			if _, err := bp.PowerShell().AddCommand(fn).Invoke(ctx); err == nil || !strings.Contains(err.Error(), method) {
+				t.Errorf("%s: %v", fn, err)
+			}
 		}
 	})
 
@@ -113,8 +133,8 @@ func TestLiveJEAEdges(t *testing.T) {
 		cctx, cc := context.WithTimeout(ctx, 2*time.Second)
 		_, err = sp.PowerShell().AddCommand("Read-GoPsrpLine").Invoke(cctx)
 		cc()
-		if err == nil {
-			t.Fatal("no error")
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "waited for an answer from Config.HostUI") {
+			t.Fatalf("%v", err)
 		}
 		waitFree(t, ctx, sp, 1)
 		if res, err := sp.PowerShell().AddCommand("Get-GoPsrpWho").Invoke(ctx); err != nil || len(res.Output) != 1 {
@@ -189,10 +209,28 @@ func TestLiveJEAEdges(t *testing.T) {
 		if o, ok := one(t, invoke(t, P().AddCommand("Get-Service").AddParameter("Name", "WinRM"))).(*clixml.Object); !ok || o.String("Name") != "WinRM" {
 			t.Errorf("allowed value refused")
 		}
-		fails(t, P().AddCommand("Get-Service").AddParameter("Name", "Spooler"), "ParameterArgumentValidationError")
-		fails(t, P().AddCommand("Get-Service").AddParameter("Name", "WinRM").AddParameter("ComputerName", "localhost"), "NamedParameterNotFound")
-		fails(t, P().AddCommand(`Microsoft.PowerShell.Management\Get-Process`), "CommandNotFoundException")
-		fails(t, P().AddScript("1 + 1"), "ScriptsNotAllowed")
+		// The server's text names the allowed values; ours adds nothing.
+		if pe := fails(t, P().AddCommand("Get-Service").AddParameter("Name", "Spooler"), "ParameterArgumentValidationError"); !strings.Contains(pe.Error(), `"WinRM,EventLog"`) {
+			t.Errorf("%v", pe)
+		}
+		for pe, want := range map[*PipelineError]string{
+			fails(t, P().AddCommand("Get-Service").AddParameter("Name", "WinRM").AddParameter("ComputerName", "localhost"), "NamedParameterNotFound"): "can hide parameters",
+			fails(t, P().AddCommand(`Microsoft.PowerShell.Management\Get-Process`), "CommandNotFoundException"):                                       "GetCommandMetadata",
+			fails(t, P().AddScript("1 + 1"), "ScriptsNotAllowed"):                                                                                     "use AddCommand",
+		} {
+			if !strings.Contains(pe.Error(), want) {
+				t.Errorf("no hint %q: %v", want, pe)
+			}
+		}
+		// The client's own script (file transfer) gets no AddScript advice.
+		_, err := pool.CopyFile(ctx, strings.NewReader("x"), `C:\Windows\Temp\gopsrp-jea.txt`)
+		if !errors.Is(err, ErrScriptsNotAllowed) || strings.Contains(err.Error(), "AddScript") {
+			t.Errorf("copy: %v", err)
+		}
+		// An unencodable value is refused before anything is sent, naming it.
+		if _, err := P().AddCommand("Get-GoPsrpTyped").AddParameter("Number", make(chan int)).Invoke(ctx); err == nil || !strings.Contains(err.Error(), "parameter -Number of Get-GoPsrpTyped") {
+			t.Errorf("encode: %v", err)
+		}
 		for _, name := range []string{`C:\Windows\System32\whoami.exe`, "whoami.exe"} {
 			if s, _ := one(t, invoke(t, P().AddCommand(name))).(string); !strings.Contains(strings.ToLower(s), "winrm va_") {
 				t.Errorf("%s: %q", name, s)
@@ -281,7 +319,7 @@ func TestLiveJEAEdges(t *testing.T) {
 			c.ConfigurationName = ep
 			_, err := Open(ctx, c)
 			var f *Fault
-			if !errors.As(err, &f) || f.WSManCode != 5 {
+			if !errors.As(err, &f) || f.WSManCode != 5 || !strings.Contains(err.Error(), "RoleDefinitions") {
 				t.Errorf("no role: %v", err)
 			}
 		}
@@ -302,7 +340,7 @@ func TestLiveJEAEdges(t *testing.T) {
 		}
 		c := base
 		c.ConfigurationName = "GoPsrpNoSuchEndpoint"
-		if _, err := Open(ctx, c); err == nil || !strings.Contains(err.Error(), "resource URI") {
+		if _, err := Open(ctx, c); err == nil || !strings.Contains(err.Error(), `no session configuration named "GoPsrpNoSuchEndpoint"`) {
 			t.Errorf("unknown endpoint: %v", err)
 		}
 		if ep := os.Getenv("GOPSRP_JEA_CLM_ENDPOINT"); ep != "" {
@@ -319,6 +357,9 @@ func TestLiveJEAEdges(t *testing.T) {
 			}
 			if _, err := cp.CopyFile(ctx, strings.NewReader("x"), `C:\Windows\Temp\gopsrp-clm.txt`); !errors.Is(err, ErrScriptsNotAllowed) {
 				t.Errorf("clm copy: %v", err)
+			}
+			if _, err := cp.PowerShell().AddScript(`[IO.File]::Exists('C:\Windows')`).Invoke(ctx); err == nil || !strings.Contains(err.Error(), "ConstrainedLanguage mode") {
+				t.Errorf("clm method: %v", err)
 			}
 		}
 	})
