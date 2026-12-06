@@ -4,6 +4,23 @@ All notable changes are listed here. The project follows
 [semantic versioning](https://semver.org); before 1.0 minor versions
 may change the API.
 
+## Unreleased
+
+Fixed (measured against a JEA endpoint on Windows Server 2022 and on a
+standalone Windows Server 2022):
+
+- A pipeline whose ctx ended while the server was sending a large output
+  held the caller up to 15 s more, and its runspace stayed busy for about
+  two minutes afterwards (the next pipeline on the pool waited that long):
+  Windows does not act on a stop while the command writes output nobody
+  receives, the stop went unanswered and the terminate was then never
+  sent. Now the output is read and thrown away while the stop is on its
+  way, the terminate is sent even when the stop got no answer, and the
+  caller waits at most 2 s for that before it gets its error (the rest
+  goes on in the background). Measured after the change: the caller got
+  its error right at the deadline and the next pipeline on the pool ran
+  at once (0.12 s instead of 118 s).
+
 ## v0.3.0 — 2026-12-06
 
 Changed (behaviour existing code may notice):

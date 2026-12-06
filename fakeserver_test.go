@@ -64,7 +64,13 @@ type fakeServer struct {
 	// loseAnswer names an action the server carries out but never
 	// answers: the reply is held until the client gives up.
 	loseAnswer atomic.Value
-	deleted    bool
+	// stopNeedsRead holds a stop signal until a Receive arrives after it,
+	// as Windows does while a command writes output nobody receives.
+	stopNeedsRead atomic.Bool
+	stopWaiting   atomic.Int32
+	stopRead      chan struct{}
+	stopReadOnce  sync.Once
+	deleted       bool
 	// perReceive caps the stream elements of one Receive answer.
 	perReceive   int
 	disconnected bool
@@ -91,7 +97,7 @@ type fakeCmd struct {
 }
 
 func newFakeServer(t *testing.T) (*fakeServer, Config) {
-	f := &fakeServer{t: t, cmds: map[string]*fakeCmd{}, perReceive: 3, attached: map[string]bool{}, maxRunspaces: 1}
+	f := &fakeServer{t: t, cmds: map[string]*fakeCmd{}, perReceive: 3, attached: map[string]bool{}, maxRunspaces: 1, stopRead: make(chan struct{})}
 	f.frag.MaxSize = 100000
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
@@ -153,6 +159,17 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := req.Header.Action[strings.LastIndexByte(req.Header.Action, '/')+1:]
+	if action == "Signal" && f.stopNeedsRead.Load() && strings.HasSuffix(req.Body.Signal.Code, "ctrl_c") {
+		f.stopWaiting.Add(1)
+		select {
+		case <-f.stopRead:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if action == "Receive" && f.stopWaiting.Load() > 0 {
+		f.stopReadOnce.Do(func() { close(f.stopRead) })
+	}
 	if lose, _ := f.loseAnswer.Load().(string); lose == action {
 		// Registered before the unlock below, so it runs after it.
 		defer func() { <-r.Context().Done() }()

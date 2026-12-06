@@ -7,6 +7,7 @@ import (
 	"iter"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/CloudNativeWorks/go-psrp/clixml"
 	"github.com/CloudNativeWorks/go-psrp/internal/psrpmsg"
@@ -129,8 +130,15 @@ func (pl *Pipeline) Events(ctx context.Context) iter.Seq2[Event, error] {
 		defer func() {
 			if !pl.finished && !stopped && !p.isDisconnected() {
 				// Stop the pipeline, then release the command: nobody
-				// reads its end any more.
-				p.abandon(ctx, pl.cmdID)
+				// reads its end any more. When ctx ended, the caller's time
+				// is up: the server may take a while to answer the stop
+				// (measured: over 15 s while it was sending a large object
+				// nobody read), so that happens in the background.
+				if ctx.Err() != nil {
+					pl.abandonInBackground(ctx)
+				} else {
+					p.abandon(ctx, pl.cmdID)
+				}
 			}
 		}()
 		for {
@@ -190,3 +198,49 @@ func (pl *Pipeline) Events(ctx context.Context) iter.Seq2[Event, error] {
 		}
 	}
 }
+
+// abandonInBackground stops and releases a pipeline whose reader's ctx
+// ended. While the stop is on its way the output is still read and thrown
+// away: a server writing output nobody receives does not act on the stop
+// (measured on Windows Server 2022: the stop got no answer for over 15 s
+// and the command held the runspace for about two minutes). The caller
+// waits abandonGrace at most; the pool's Close does not wait at all.
+func (pl *Pipeline) abandonInBackground(ctx context.Context) {
+	p := pl.pool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abandonDrain)
+		defer cancel()
+		stopped := make(chan error, 1)
+		go func() { stopped <- p.signal(dctx, pl.cmdID, wsman.SignalStop) }()
+		for dctx.Err() == nil {
+			msgs, end, err := p.receive(dctx, pl.cmdID, &pl.defrag)
+			if err != nil {
+				break
+			}
+			for _, m := range msgs {
+				if m.Type == psrpmsg.PipelineState {
+					end = true
+				}
+			}
+			if end {
+				break
+			}
+		}
+		err := <-stopped
+		var f *wsman.Fault
+		if err == nil || !errors.As(err, &f) {
+			_ = p.signal(context.WithoutCancel(ctx), pl.cmdID, wsman.SignalTerminate)
+		}
+	}()
+	t := time.NewTimer(abandonGrace)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+}
+
+// abandonDrain bounds how long an abandoned pipeline's output is read.
+var abandonDrain = time.Minute

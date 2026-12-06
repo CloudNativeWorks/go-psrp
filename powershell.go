@@ -490,10 +490,19 @@ func (p *RunspacePool) mayHaveStarted(err error) bool {
 // answers the stop with a fault and nothing more is sent.
 func (p *RunspacePool) abandon(ctx context.Context, cmdID string) {
 	dctx := context.WithoutCancel(ctx)
-	if p.signal(dctx, cmdID, wsman.SignalStop) == nil {
+	err := p.signal(dctx, cmdID, wsman.SignalStop)
+	// A fault is the server's answer (it does not know the command): nothing
+	// more to release. A stop that got no answer still needs the terminate,
+	// or the command would hold its runspace until it ends on its own.
+	var f *wsman.Fault
+	if err == nil || !errors.As(err, &f) {
 		_ = p.signal(dctx, cmdID, wsman.SignalTerminate)
 	}
 }
+
+// abandonGrace is how long a caller whose ctx ended waits for the stop
+// before it gets its error (a variable for tests).
+var abandonGrace = 2 * time.Second
 
 func packFragments(frags [][]byte, max int) [][]byte {
 	var out [][]byte
@@ -511,9 +520,12 @@ func packFragments(frags [][]byte, max int) [][]byte {
 	return out
 }
 
+// signalTimeout bounds one signal request (a variable for tests).
+var signalTimeout = 15 * time.Second
+
 // signal sends a signal to a command (best effort).
 func (p *RunspacePool) signal(ctx context.Context, cmdID, code string) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, signalTimeout)
 	defer cancel()
 	err := p.sh.Signal(ctx, p.shellID, cmdID, code)
 	if err != nil {

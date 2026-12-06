@@ -151,6 +151,66 @@ func TestCancelReleasesCommand(t *testing.T) {
 	}
 }
 
+// A cancelled pipeline whose stop the server does not answer: the caller
+// gets its error at once, and the command is still terminated afterwards
+// (measured on Windows Server 2022: a stop sent while the server was
+// streaming a large object nobody read got no answer for over 15 s, and
+// without the terminate the command held the runspace for 105 s).
+func TestCancelWithUnansweredStopReturnsAtOnceAndTerminates(t *testing.T) {
+	oldT, oldG := signalTimeout, abandonGrace
+	signalTimeout, abandonGrace = 300*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { signalTimeout, abandonGrace = oldT, oldG })
+	f, pool, ctx := openFake(t)
+	f.loseAnswer.Store("Signal")
+	c, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := pool.PowerShell().AddCommand("Hang").Invoke(c)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("%v", err)
+	}
+	if took := time.Since(start); took > 250*time.Millisecond {
+		t.Fatalf("Invoke returned after %v, want right after the deadline", took)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.mu.Lock()
+		got := append([]string(nil), f.signals...)
+		f.mu.Unlock()
+		if len(got) >= 2 {
+			if !strings.HasSuffix(got[0], "ctrl_c") || !strings.HasSuffix(got[1], "terminate") {
+				t.Fatalf("signals %v", got)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no terminate after an unanswered stop: %v", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A stop that Windows acts on only once the command's output is read: the
+// abandoned pipeline's output is read while the stop is on its way, so the
+// stop is answered and the caller is not held up.
+func TestCancelDrainsOutputSoTheStopIsAnswered(t *testing.T) {
+	oldT, oldG := signalTimeout, abandonGrace
+	signalTimeout, abandonGrace = time.Second, 2*time.Second
+	t.Cleanup(func() { signalTimeout, abandonGrace = oldT, oldG })
+	f, pool, ctx := openFake(t)
+	f.stopNeedsRead.Store(true)
+	c, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := pool.PowerShell().AddCommand("Hang").Invoke(c)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("%v", err)
+	}
+	if took := time.Since(start); took > 700*time.Millisecond {
+		t.Fatalf("Invoke returned after %v: the stop was not answered (no output read while it waited)", took)
+	}
+}
+
 // A host that cannot read a SecureString answers with an error and no
 // key exchange is started for the empty value.
 func TestRefusedSecureReadNeedsNoKey(t *testing.T) {
