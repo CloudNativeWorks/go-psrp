@@ -535,6 +535,11 @@ v, ok := o.Property("Length")
   and `Open` then says the server ended the pool while it was opening.
 - `exit` inside a role function ends that pipeline quietly; the pool goes
   on.
+- An endpoint that runs as a group managed service account
+  (`GroupManagedServiceAccount`) needs nothing different from the client;
+  commands run as the gMSA and reach other servers as it (a virtual
+  account reaches them as the computer account). Measured on Windows
+  Server 2022 and 2016.
 - A function declared without `[CmdletBinding()]` takes a parameter it
   does not have without complaint (PowerShell puts it in `$args`); give
   role functions `[CmdletBinding()]` to have unknown parameters refused.
@@ -606,6 +611,7 @@ Live tests run against a real host when these are set (all but the
 | `GOPSRP_CREDSSP_SHARE` | CredSSP tests: a UNC path on another machine (needs CredSSP allowed on the server); with the Kerberos variables also CredSSP with Kerberos inside |
 | `GOPSRP_CERT`, `GOPSRP_CERT_KEY`, `GOPSRP_CERT_USER` | Client certificate test (certificate mapped to that local account) |
 | `GOPSRP_JEA_ENDPOINT` | JEA tests (endpoint set up as in [testdata/jea](testdata/jea/README.md)); `GOPSRP_JEA_NOROLE_ENDPOINT`, `GOPSRP_JEA_BROKEN_ENDPOINT` and `GOPSRP_JEA_CLM_ENDPOINT` add the other endpoints described there |
+| `GOPSRP_JEA_GMSA_ENDPOINT`, `GOPSRP_JEA_GMSA_ACCOUNT`, `GOPSRP_JEA_GMSA_SHARE` | A JEA endpoint running as a gMSA, the account it runs as and a file on another server only that account may read ([testdata/jea](testdata/jea/README.md)); `GOPSRP_JEA_GMSA_VA_ENDPOINT` adds a virtual-account endpoint that must be refused it |
 | `GOPSRP_STRESS` | Stress tests with the live variables: pools and pipelines at once, cancel storms, a streamed large answer (memory), a network that resets and black-holes connections (no command runs twice), a slow link, disconnect loops, WinRS, and SSH with the `GOPSRP_SSH_*` variables. `GOPSRP_STRESS_SCALE` multiplies their sizes; `GOPSRP_STRESS_SLOW` adds a 2.5-minute idle-connection test |
 | `GOPSRP_STRESS_SERVER` | Tests that lower the host's WinRM limits (`MaxEnvelopeSizekb`, shell, operation and memory quotas) and restart WinRM, then put every value back: use a test machine |
 
