@@ -35,6 +35,7 @@ Fixed:
   with a key as short as 40 bits.
 - An answer that names the encrypted content type but holds no encrypted
   part is an error; it passed as an empty answer.
+- golang.org/x/net v0.64.0, for GO-2026-7051.
 
 ## v0.3.1 — 2026-12-06
 

@@ -237,11 +237,9 @@ func (p *RunspacePool) runRawUIMethod(ctx context.Context, mi int32, params []an
 	if r == nil {
 		return nil, true, fmt.Errorf("the host has no console (%s)", hostMethodNames[mi])
 	}
-	arg := func(i int) any {
-		if i < len(params) {
-			return params[i]
-		}
-		return nil
+	var arg any // every method below takes at most one it needs
+	if len(params) > 0 {
+		arg = params[0]
 	}
 	set := func(field string, apply func(*RawUIState)) (any, bool, error) {
 		s := r.RawUI(ctx)
@@ -271,26 +269,26 @@ func (p *RunspacePool) runRawUIMethod(ctx context.Context, mi int32, params []an
 	case hmGetMaxPhysicalWindowSize:
 		return sizeObject(r.RawUI(ctx).MaxPhysicalWindowSize), true, nil
 	case hmSetForegroundColor:
-		return set("ForegroundColor", func(s *RawUIState) { s.ForegroundColor = anyI32(arg(0)) })
+		return set("ForegroundColor", func(s *RawUIState) { s.ForegroundColor = anyI32(arg) })
 	case hmSetBackgroundColor:
-		return set("BackgroundColor", func(s *RawUIState) { s.BackgroundColor = anyI32(arg(0)) })
+		return set("BackgroundColor", func(s *RawUIState) { s.BackgroundColor = anyI32(arg) })
 	case hmSetCursorPosition:
-		return set("CursorPosition", func(s *RawUIState) { s.CursorPosition = Coordinates{propI32(arg(0), "x"), propI32(arg(0), "y")} })
+		return set("CursorPosition", func(s *RawUIState) { s.CursorPosition = Coordinates{propI32(arg, "x"), propI32(arg, "y")} })
 	case hmSetWindowPosition:
-		return set("WindowPosition", func(s *RawUIState) { s.WindowPosition = Coordinates{propI32(arg(0), "x"), propI32(arg(0), "y")} })
+		return set("WindowPosition", func(s *RawUIState) { s.WindowPosition = Coordinates{propI32(arg, "x"), propI32(arg, "y")} })
 	case hmSetCursorSize:
-		return set("CursorSize", func(s *RawUIState) { s.CursorSize = anyI32(arg(0)) })
+		return set("CursorSize", func(s *RawUIState) { s.CursorSize = anyI32(arg) })
 	case hmSetBufferSize:
-		return set("BufferSize", func(s *RawUIState) { s.BufferSize = Size{propI32(arg(0), "width"), propI32(arg(0), "height")} })
+		return set("BufferSize", func(s *RawUIState) { s.BufferSize = Size{propI32(arg, "width"), propI32(arg, "height")} })
 	case hmSetWindowSize:
-		return set("WindowSize", func(s *RawUIState) { s.WindowSize = Size{propI32(arg(0), "width"), propI32(arg(0), "height")} })
+		return set("WindowSize", func(s *RawUIState) { s.WindowSize = Size{propI32(arg, "width"), propI32(arg, "height")} })
 	case hmSetWindowTitle:
-		title, _ := arg(0).(string)
+		title, _ := arg.(string)
 		return set("WindowTitle", func(s *RawUIState) { s.WindowTitle = title })
 	case hmGetKeyAvailable:
 		return false, true, nil // PowerShell 5.1 answers KeyAvailable itself
 	case hmReadKey:
-		opts := ReadKeyOptions(anyI32(arg(0)))
+		opts := ReadKeyOptions(anyI32(arg))
 		if opts == 0 {
 			opts = ReadKeyIncludeKeyDown
 		}

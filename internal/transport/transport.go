@@ -468,7 +468,7 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 				cfg.Renegotiation = tls.RenegotiateOnceAsClient
 			}
 			if cfg.MaxVersion == 0 {
-				cfg.MaxVersion = tls.VersionTLS12
+				cfg.MaxVersion = tls.VersionTLS12 //nolint:gosec // see above: TLS 1.3 cannot carry it
 			}
 		}
 		tc := tls.Client(conn, cfg)
