@@ -32,6 +32,10 @@ type Handshake interface {
 	Sealer() (Sealer, error)
 }
 
+// presenter is a Handshake whose credentials reach the server in one of its
+// tokens: from then on a 401 refuses them, whatever token it carries.
+type presenter interface{ presented() bool }
+
 // NTLM authenticates with NTLMv2 under the "Negotiate" scheme, which
 // Windows accepts without SPNEGO wrapping.
 type NTLM struct {
@@ -72,9 +76,14 @@ func (h *ntlmHandshake) Step(in []byte) ([]byte, error) {
 
 func (h *ntlmHandshake) Done() bool { return h.sess != nil }
 
+func (h *ntlmHandshake) presented() bool { return h.sess != nil }
+
 func (h *ntlmHandshake) Sealer() (Sealer, error) {
 	if h.sess == nil {
 		return nil, errors.New("transport: NTLM context not established")
+	}
+	if !h.sess.Strong() {
+		return nil, errors.New("transport: the server does not agree to NTLM encryption with a 128-bit key; use HTTPS")
 	}
 	return ntlmSealer{h.sess}, nil
 }

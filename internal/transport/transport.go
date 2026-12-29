@@ -20,7 +20,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,8 +61,8 @@ type Config struct {
 	// polls (LongPoll) may hold all but two of them, so other requests
 	// never wait behind a server's operation timeout.
 	MaxConns int
-	// IdleTimeout drops a connection idle this long instead of reusing it
-	// (default 60 s; HTTP.sys closes idle connections after 120 s).
+	// IdleTimeout closes a connection that was idle this long (default
+	// 60 s; HTTP.sys closes idle connections after 120 s).
 	IdleTimeout time.Duration
 	// MaxResponse caps a response body (default 64 MiB).
 	MaxResponse int64
@@ -86,11 +88,15 @@ type Transport struct {
 	closed bool
 }
 
-// HTTPError is a non-200 answer. Body holds the (decrypted) SOAP fault
-// when the server sent one.
+// HTTPError is a non-200 answer other than 401 (UnauthorizedError). Body
+// holds the (decrypted) SOAP fault when the server sent one.
 type HTTPError struct {
 	Status int
+	Header http.Header
 	Body   []byte
+	// Sealed reports that Body arrived encrypted on this connection: only
+	// then is it proven to come from the server that was signed in to.
+	Sealed bool
 }
 
 func (e *HTTPError) Error() string {
@@ -104,6 +110,28 @@ var errHeaderTooLarge = errors.New("answer headers larger than 1 MiB")
 
 // ErrUnauthorized is returned when the server refuses the credentials.
 var ErrUnauthorized = errors.New("wsman: the server refused the credentials (HTTP 401)")
+
+// UnauthorizedError is ErrUnauthorized (errors.Is) with the answer that
+// refused: its WWW-Authenticate values name the schemes the server offers.
+type UnauthorizedError struct {
+	Header http.Header
+	Body   []byte
+	// Cause is what the server's token says about the refusal (a Kerberos
+	// error such as KRB_AP_ERR_SKEW), nil for none.
+	Cause error
+}
+
+func (e *UnauthorizedError) Error() string {
+	if e.Cause != nil {
+		return ErrUnauthorized.Error() + ": " + e.Cause.Error()
+	}
+	return ErrUnauthorized.Error()
+}
+
+func (e *UnauthorizedError) Unwrap() error { return e.Cause }
+
+// Is makes errors.Is(err, ErrUnauthorized) hold.
+func (e *UnauthorizedError) Is(target error) bool { return target == ErrUnauthorized }
 
 // New returns a Transport.
 func New(cfg Config) (*Transport, error) {
@@ -146,6 +174,14 @@ func New(cfg Config) (*Transport, error) {
 		return nil, errors.New("transport: Basic authentication over plain HTTP needs EncryptNever (and AllowUnencrypted on the server)")
 	}
 	return &Transport{cfg: cfg, slots: make(chan struct{}, cfg.MaxConns), polls: make(chan struct{}, max(1, cfg.MaxConns-2))}, nil
+}
+
+// traceConn tells ctx's httptrace that a connection is ready: a new one
+// before it authenticates.
+func traceConn(ctx context.Context, c net.Conn, reused bool) {
+	if tr := httptrace.ContextClientTrace(ctx); tr != nil && tr.GotConn != nil {
+		tr.GotConn(httptrace.GotConnInfo{Conn: c, Reused: reused})
+	}
 }
 
 type longPollKey struct{}
@@ -194,7 +230,8 @@ type lane struct {
 	sealer   Sealer
 	lastUsed time.Time
 	used     bool
-	closing  bool // the server announced Connection: close, or the lane must not be reused
+	reap     *time.Timer // closes the lane when it stays idle
+	closing  bool        // the server announced Connection: close, or the lane must not be reused
 }
 
 // meteredConn counts what an answer has delivered and caps its headers.
@@ -247,6 +284,9 @@ func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte,
 			return nil, notSentError{err}
 		}
 		reused := l.used
+		if reused {
+			traceConn(ctx, l.conn, true)
+		}
 		resp, err := t.send(ctx, l, msg)
 		answered := l.meter.read > 0
 		if err == nil {
@@ -300,14 +340,53 @@ func (t *Transport) take(ctx context.Context) (*lane, error) {
 	for len(t.idle) > 0 {
 		l := t.idle[len(t.idle)-1]
 		t.idle = t.idle[:len(t.idle)-1]
-		if time.Since(l.lastUsed) < t.cfg.IdleTimeout {
-			t.mu.Unlock()
+		l.reap.Stop()
+		t.mu.Unlock()
+		if idle := time.Since(l.lastUsed); idle < t.cfg.IdleTimeout && (idle < checkIdleAfter || l.quiet()) {
 			return l, nil
 		}
 		_ = l.conn.Close()
+		t.mu.Lock()
+		if t.closed {
+			t.mu.Unlock()
+			return nil, fmt.Errorf("wsman: %w", net.ErrClosed)
+		}
 	}
 	t.mu.Unlock()
 	return t.dial(ctx)
+}
+
+// checkIdleAfter is how long a connection may rest before it is checked
+// (quiet, up to a millisecond) ahead of its next use.
+const checkIdleAfter = 50 * time.Millisecond
+
+// quiet reports whether an idle connection is still open with nothing to
+// read. The server closes connections (idle for 120 s, the WinRM service
+// restarted) without the client noticing until its next request fails, and
+// a request that is not idempotent must not be sent a second time then.
+// A connection without deadlines (Config.Dial through an SSH client) is not
+// checked: the read would not end.
+func (l *lane) quiet() bool {
+	if l.conn.SetReadDeadline(time.Now().Add(time.Millisecond)) != nil {
+		return true
+	}
+	_, err := l.br.Peek(1)
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// reapIdle closes a connection nobody used for IdleTimeout.
+func (t *Transport) reapIdle(l *lane) {
+	t.mu.Lock()
+	i := slices.Index(t.idle, l)
+	if i < 0 || time.Since(l.lastUsed) < t.cfg.IdleTimeout {
+		// In use, or used again since this timer fired: put set a new one.
+		t.mu.Unlock()
+		return
+	}
+	t.idle = slices.Delete(t.idle, i, i+1)
+	t.mu.Unlock()
+	_ = l.conn.Close()
 }
 
 func (t *Transport) put(l *lane) {
@@ -318,6 +397,7 @@ func (t *Transport) put(l *lane) {
 		_ = l.conn.Close()
 		return
 	}
+	l.reap = time.AfterFunc(t.cfg.IdleTimeout, func() { t.reapIdle(l) })
 	t.idle = append(t.idle, l)
 	t.mu.Unlock()
 }
@@ -329,6 +409,7 @@ func (t *Transport) Close() error {
 	defer t.mu.Unlock()
 	t.closed = true
 	for _, l := range t.idle {
+		l.reap.Stop()
 		_ = l.conn.Close()
 	}
 	t.idle = nil
@@ -400,6 +481,7 @@ func (t *Transport) dial(ctx context.Context) (*lane, error) {
 		}
 		conn = tc
 	}
+	traceConn(ctx, conn, false)
 	m := &meteredConn{Conn: conn}
 	l := &lane{conn: conn, meter: m, br: bufio.NewReaderSize(m, 64<<10)}
 	if t.cfg.Auth != nil {
@@ -445,8 +527,13 @@ func (t *Transport) authenticate(ctx context.Context, l *lane, host string, cbt 
 		t.cfg.Logger.Debug("auth round", "scheme", scheme, "round", round, "status", resp.StatusCode, "token_bytes", len(tok))
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
-			if tok == nil {
-				return ErrUnauthorized
+			p, ok := hs.(presenter)
+			if presented := ok && p.presented(); tok == nil || presented {
+				ue := &UnauthorizedError{Header: resp.Header, Body: body}
+				if tok != nil {
+					_, ue.Cause = hs.Step(tok)
+				}
+				return ue
 			}
 			in = tok
 			continue
@@ -468,7 +555,7 @@ func (t *Transport) authenticate(ctx context.Context, l *lane, host string, cbt 
 			}
 			return nil
 		default:
-			return &HTTPError{Status: resp.StatusCode, Body: body}
+			return &HTTPError{Status: resp.StatusCode, Header: resp.Header, Body: body}
 		}
 	}
 	return fmt.Errorf("wsman: %s authentication did not complete", scheme)
@@ -499,6 +586,7 @@ func (t *Transport) send(ctx context.Context, l *lane, msg []byte) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
+	sealed := false
 	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "multipart/encrypted") || strings.HasPrefix(ct, "multipart/x-multi-encrypted") {
 		if l.sealer == nil {
 			return nil, errors.New("wsman: encrypted answer on an unsealed connection")
@@ -507,6 +595,7 @@ func (t *Transport) send(ctx context.Context, l *lane, msg []byte) ([]byte, erro
 			l.closing = true
 			return nil, err
 		}
+		sealed = true
 	} else if l.sealer != nil {
 		// The server did not decrypt our message (HTTP.sys refused it, or
 		// someone else answered): its sequence numbers no longer match
@@ -521,9 +610,9 @@ func (t *Transport) send(ctx context.Context, l *lane, msg []byte) ([]byte, erro
 	case http.StatusOK:
 		return rbody, nil
 	case http.StatusUnauthorized:
-		return nil, ErrUnauthorized
+		return nil, &UnauthorizedError{Header: resp.Header, Body: rbody}
 	default:
-		return nil, &HTTPError{Status: resp.StatusCode, Body: rbody}
+		return nil, &HTTPError{Status: resp.StatusCode, Header: resp.Header, Body: rbody, Sealed: sealed}
 	}
 }
 
@@ -575,6 +664,9 @@ func (t *Transport) roundTrip(ctx context.Context, l *lane, hdr http.Header, bod
 		return nil, nil, wrapCtx(ctx, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if tr := httptrace.ContextClientTrace(ctx); tr != nil && tr.GotFirstResponseByte != nil {
+		tr.GotFirstResponseByte()
+	}
 	rbody, err := io.ReadAll(io.LimitReader(resp.Body, t.cfg.MaxResponse+1))
 	if err != nil {
 		return nil, nil, wrapCtx(ctx, err)

@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jcmturner/gokrb5/v8/client"
 	"golang.org/x/net/http/httpproxy"
 
 	"github.com/CloudNativeWorks/go-psrp/internal/transport"
@@ -243,6 +244,12 @@ type KerberosConfig struct {
 	// /tmp/krb5cc_<uid> is used, as MIT Kerberos does. A cache holding
 	// another principal than a non-empty Username is refused.
 	CCacheFile string
+	// Login, when set, provides a logged-in client instead of the settings
+	// above (except SPN), so that a program can share one login between
+	// connections and choose the KDC itself. It is called for each new
+	// connection; release is called once the service ticket was taken from
+	// the client. It cannot be combined with a password, keytab or cache.
+	Login func(ctx context.Context) (cl *client.Client, release func(), err error)
 }
 
 // CredSSPConfig configures AuthCredSSP.
@@ -287,9 +294,21 @@ func (c *Config) resourceURI() string {
 }
 
 func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
-	u, err := c.endpoint()
+	tc, u, err := c.transportConfig()
 	if err != nil {
 		return nil, nil, err
+	}
+	tr, err := transport.New(tc)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tr, u, nil
+}
+
+func (c *Config) transportConfig() (transport.Config, *url.URL, error) {
+	u, err := c.endpoint()
+	if err != nil {
+		return transport.Config{}, nil, err
 	}
 	tc := transport.Config{
 		Endpoint:    u,
@@ -311,7 +330,7 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 	case AuthKerberos:
 		k, err := newKerberos(c)
 		if err != nil {
-			return nil, nil, err
+			return transport.Config{}, nil, err
 		}
 		tc.Auth = k
 	case AuthBasic:
@@ -320,25 +339,21 @@ func (c *Config) newTransport() (*transport.Transport, *url.URL, error) {
 		tc.Certificate = true
 	case AuthCredSSP:
 		if c.Password == "" {
-			return nil, nil, errors.New("psrp: CredSSP hands the password to the server; it needs Config.Password")
+			return transport.Config{}, nil, errors.New("psrp: CredSSP hands the password to the server; it needs Config.Password")
 		}
 		cs := &transport.CredSSP{User: c.Username, Password: c.Password}
 		if c.CredSSP.Kerberos {
 			k, err := newKerberos(c)
 			if err != nil {
-				return nil, nil, err
+				return transport.Config{}, nil, err
 			}
 			cs.Kerberos = k
 		}
 		tc.Auth = cs
 	default:
-		return nil, nil, fmt.Errorf("psrp: unknown auth method %v", c.Auth)
+		return transport.Config{}, nil, fmt.Errorf("psrp: unknown auth method %v", c.Auth)
 	}
-	tr, err := transport.New(tc)
-	if err != nil {
-		return nil, nil, err
-	}
-	return tr, u, nil
+	return tc, u, nil
 }
 
 // ProxyFromEnvironment picks the proxy from HTTPS_PROXY / HTTP_PROXY

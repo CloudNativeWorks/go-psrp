@@ -71,9 +71,9 @@ var errBadEncrypted = errors.New("transport: malformed encrypted message")
 func openBody(s Sealer, body []byte) ([]byte, error) {
 	var out []byte
 	rest := body
-	for {
+	for parts := 0; ; parts++ {
 		rest = bytes.TrimLeft(rest, "\r\n")
-		if len(rest) == 0 {
+		if len(rest) == 0 && parts > 0 {
 			return out, nil
 		}
 		var ok bool
@@ -81,6 +81,9 @@ func openBody(s Sealer, body []byte) ([]byte, error) {
 			return nil, errBadEncrypted
 		}
 		if bytes.HasPrefix(rest, []byte("--")) { // closing boundary
+			if parts == 0 {
+				return nil, errBadEncrypted // nothing here proves the sender
+			}
 			return out, nil
 		}
 		// Header part: lines up to the next boundary.

@@ -350,6 +350,21 @@ taking turns, none in 1,200. If stdin cannot be delivered, `Exec`
 interrupts the program and returns the error; a program that stops
 reading its input (it ended early) is not an error.
 
+### Sending your own WS-Management messages
+
+A program with its own WS-Management layer can use only the connections:
+they authenticate with NTLM or Kerberos and seal every message over HTTP,
+so the server keeps `AllowUnencrypted` at `false`.
+
+```go
+mc, err := psrp.NewMessageClient(cfg, psrp.MessageClientOptions{})
+defer mc.Close()
+answer, err := mc.Send(ctx, envelope, psrp.MessageOptions{LongPoll: isReceive})
+```
+
+A refusal is a `*psrp.HTTPError` or `*psrp.UnauthorizedError` with the
+answer's headers and decrypted body.
+
 ### Credentials as parameters
 
 ```go

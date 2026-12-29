@@ -4,6 +4,38 @@ All notable changes are listed here. The project follows
 [semantic versioning](https://semver.org); before 1.0 minor versions
 may change the API.
 
+## v0.4.0 — 2026-12-29
+
+Added:
+
+- `MessageClient`: sends WS-Management messages a program builds itself
+  over this package's authenticated, sealed connections, for programs with
+  their own WS-Management layer. Measured with WinRS commands against
+  Windows Server 2016 and 2022, NTLM and Kerberos, with
+  `AllowUnencrypted` false and true.
+- `KerberosConfig.Login`: the program provides the logged-in Kerberos
+  client, to share one login between connections or to choose the KDC.
+- `HTTPError` and `UnauthorizedError`: the answer behind a refusal, with
+  its headers. `errors.Is(err, ErrUnauthorized)` works as before.
+  `HTTPError.Sealed` says whether the body arrived encrypted.
+
+Fixed:
+
+- A connection idle for its idle timeout is closed at that moment; it
+  stayed open until the next request or `Close`.
+- The first message after a pause failed when the server had closed the
+  kept-alive connection meanwhile (idle for two minutes, or the WinRM
+  service restarted) and the message could not be repeated. A connection
+  that rested for 50 ms or more is checked before it is used.
+- A refused sign-in whose answer carries a token (a Kerberos error, a
+  SPNEGO reject) was not reported as `ErrUnauthorized`. It is now, with
+  the Kerberos error in its text.
+- NTLM messages are sealed only with a 128-bit key and key exchange, which
+  every supported Windows offers. A server that offered less was accepted,
+  with a key as short as 40 bits.
+- An answer that names the encrypted content type but holds no encrypted
+  part is an error; it passed as an empty answer.
+
 ## v0.3.1 — 2026-12-06
 
 Fixed (measured against a JEA endpoint on Windows Server 2022 and on a

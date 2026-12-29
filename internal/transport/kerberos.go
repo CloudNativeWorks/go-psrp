@@ -40,6 +40,10 @@ type Kerberos struct {
 	// CCache, when set, is a credential cache with a ticket-granting
 	// ticket (kinit); User and Realm then come from it.
 	CCache *credentials.CCache
+	// Login, when set, provides the logged-in client for one connection
+	// instead of Password, Keytab or CCache; release is called when the
+	// service ticket was taken from it.
+	Login func(ctx context.Context) (cl *client.Client, release func(), err error)
 
 	cl     *client.Client
 	clLock sync.Mutex
@@ -123,9 +127,16 @@ const (
 
 var krb5OID = asn1.ObjectIdentifier{1, 2, 840, 113554, 1, 2, 2}
 
-func (k *Kerberos) Start(_ context.Context, host string, cbt []byte) (Handshake, error) {
-	cl, err := k.client()
-	if err != nil {
+func (k *Kerberos) Start(ctx context.Context, host string, cbt []byte) (Handshake, error) {
+	var cl *client.Client
+	var err error
+	if k.Login != nil {
+		var release func()
+		if cl, release, err = k.Login(ctx); err != nil {
+			return nil, err
+		}
+		defer release()
+	} else if cl, err = k.client(); err != nil {
 		return nil, err
 	}
 	spn := k.SPN
@@ -286,6 +297,8 @@ func (h *krbHandshake) Step(in []byte) ([]byte, error) {
 }
 
 func (h *krbHandshake) Done() bool { return h.done }
+
+func (h *krbHandshake) presented() bool { return h.sent }
 
 func (h *krbHandshake) Sealer() (Sealer, error) {
 	if !h.done {

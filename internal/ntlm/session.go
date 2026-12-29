@@ -37,6 +37,14 @@ func newSession(flags uint32, exported []byte) *Session {
 	return s
 }
 
+// Strong reports whether both sides agreed to sign and seal with a 128-bit
+// key made for this session. NTLM does not authenticate the server, so
+// whoever answers could ask for less.
+func (s *Session) Strong() bool {
+	const need = flagSign | flagSeal | flag128 | flagKeyExchange
+	return s.flags&need == need
+}
+
 func signKey(exported []byte, dir string) []byte {
 	h := md5.New()
 	h.Write(exported)

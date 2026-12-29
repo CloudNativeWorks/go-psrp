@@ -16,6 +16,12 @@ import (
 // "DOMAIN\user" and "user" take Kerberos.Realm. Without a password it
 // logs in with a keytab or a credential cache.
 func newKerberos(c *Config) (*transport.Kerberos, error) {
+	if c.Kerberos.Login != nil {
+		if c.Password != "" || c.Kerberos.KeytabFile != "" || c.Kerberos.CCacheFile != "" {
+			return nil, errors.New("psrp: Kerberos.Login takes the place of a password, keytab or credential cache; give only one")
+		}
+		return &transport.Kerberos{SPN: c.Kerberos.SPN, Login: c.Kerberos.Login}, nil
+	}
 	k := &transport.Kerberos{Password: c.Password, KDCs: c.Kerberos.KDCs, SPN: c.Kerberos.SPN}
 	cache := c.Kerberos.CCacheFile
 	if cache == "" && c.Password == "" && c.Kerberos.KeytabFile == "" {
