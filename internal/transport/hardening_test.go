@@ -145,6 +145,42 @@ func TestNoRetryAfterPartialAnswer(t *testing.T) {
 	}
 }
 
+// The caller learns that an answer had begun, however it ended, and only
+// then: it may ask again after a silent server, not after a lost answer.
+func TestLostAnswerIsMarked(t *testing.T) {
+	for name, c := range map[string]struct {
+		answer string
+		hold   bool // keep the connection open, silent
+		want   bool
+	}{
+		"half a body, then silence": {"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n<partial", true, true},
+		"half a header":             {"HTTP/1.1 200 OK\r\nContent-", true, true},
+		"half a body, then closed":  {"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n<partial", false, true},
+		"silence":                   {"", true, false},
+		"closed":                    {"", false, false},
+		"a refusal":                 {"HTTP/1.1 401 X\r\nContent-Length: 0\r\n\r\n", true, false},
+		"a fault":                   {"HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n", true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			u, _ := fakeHTTP(t, func(_ int32, _ *http.Request, conn net.Conn) bool {
+				_, _ = conn.Write([]byte(c.answer))
+				return c.hold
+			})
+			tr, _ := New(Config{Endpoint: u, BasicUser: "u", BasicPassword: "p", Encryption: EncryptNever})
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_, err := tr.Do(ctx, []byte("<receive/>"), false)
+			if err == nil || errors.Is(err, ErrAnswerLost) != c.want {
+				t.Fatalf("lost=%v, want %v: %v", errors.Is(err, ErrAnswerLost), c.want, err)
+			}
+			if name == "half a body, then silence" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("the cause is gone: %v", err)
+			}
+		})
+	}
+}
+
 // A connection the server closed before answering is still retried.
 func TestRetryOnClosedIdleConnection(t *testing.T) {
 	u, reqs := fakeHTTP(t, func(n int32, _ *http.Request, c net.Conn) bool {

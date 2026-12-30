@@ -111,6 +111,18 @@ var errHeaderTooLarge = errors.New("answer headers larger than 1 MiB")
 // ErrUnauthorized is returned when the server refuses the credentials.
 var ErrUnauthorized = errors.New("wsman: the server refused the credentials (HTTP 401)")
 
+// ErrAnswerLost marks (errors.Is) a message whose answer had begun to arrive
+// and could not be read to its end. The server carried the message out; for
+// a Receive, the output that answer held is gone, and asking again returns
+// only what follows it.
+var ErrAnswerLost = errors.New("wsman: the answer was not received in full")
+
+// lostAnswer is an error that is also ErrAnswerLost.
+type lostAnswer struct{ error }
+
+func (e lostAnswer) Unwrap() error        { return e.error }
+func (e lostAnswer) Is(target error) bool { return target == ErrAnswerLost }
+
 // UnauthorizedError is ErrUnauthorized (errors.Is) with the answer that
 // refused: its WWW-Authenticate values name the schemes the server offers.
 type UnauthorizedError struct {
@@ -301,7 +313,13 @@ func (t *Transport) Do(ctx context.Context, msg []byte, retryable bool) ([]byte,
 			return nil, err
 		}
 		_ = l.conn.Close()
-		if errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			return nil, err
+		}
+		if answered {
+			err = lostAnswer{err}
+		}
+		if ctx.Err() != nil {
 			return nil, err
 		}
 		// Only when nothing of an answer arrived: a Receive the server

@@ -45,6 +45,13 @@ type HTTPError = transport.HTTPError
 // refused the credentials.
 type UnauthorizedError = transport.UnauthorizedError
 
+// ErrAnswerLost marks (errors.Is) a message whose answer had begun to arrive
+// and could not be read to its end, for example because the network went
+// silent. The server carried the message out. Do not repeat a Receive then:
+// the output that answer held is gone, and the next one returns only what
+// follows it.
+var ErrAnswerLost = transport.ErrAnswerLost
+
 // NewMessageClient returns a client for cfg's endpoint. Only the fields of
 // cfg that describe the connection are used. Nothing is sent before the
 // first message.

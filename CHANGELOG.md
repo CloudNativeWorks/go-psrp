@@ -4,6 +4,14 @@ All notable changes are listed here. The project follows
 [semantic versioning](https://semver.org); before 1.0 minor versions
 may change the API.
 
+## v0.4.1 — 2026-12-30
+
+Added:
+
+- `ErrAnswerLost`: tells a message whose answer broke off from one the
+  server never answered. A program that polls again after a timed-out
+  Receive would otherwise lose the output of the broken answer unnoticed.
+
 ## v0.4.0 — 2026-12-29
 
 Added:
